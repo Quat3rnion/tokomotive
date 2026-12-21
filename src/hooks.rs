@@ -39,6 +39,13 @@ pub struct Hook {
     pub(crate) secret: String,
 }
 impl Hook {
+    /// The scheme, host and port of the URL. A path or query can hold a
+    /// credential, so read-only pages show only this.
+    pub fn url_origin(&self) -> String {
+        reqwest::Url::parse(&self.url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default()
+    }
     pub fn stage(&self, stage: &str) -> bool {
         match stage {
             "pre_request" => self.pre_request,
@@ -80,6 +87,28 @@ pub struct Call {
     pub status: Option<u16>,
 }
 
+/// The `data` of a post_response call.
+pub(crate) fn response_data(request: &Value, body: &Value, status: u16) -> Value {
+    json!({"request":request,"body":body,"status":status})
+}
+
+/// The `data` of an event without bodies.
+pub(crate) fn event_data(ledger_id: i64, entry: &db::NewEntry) -> Value {
+    json!({"ledger_id":ledger_id,"ledger":entry})
+}
+
+/// Add the bodies of an event. A request over the cap is null.
+pub(crate) fn event_bodies(data: &mut Value, request: &Value, response: Option<Value>) {
+    data["request"] = if request.to_string().len() <= RESPONSE_LIMIT {
+        request.clone()
+    } else {
+        Value::Null
+    };
+    data["response"] = response.unwrap_or(Value::Null);
+    data["bodies_omitted_over_cap"] =
+        Value::Bool(data["request"].is_null() || data["response"].is_null());
+}
+
 /// The outer deadline includes DNS, connection, headers, and every response byte.
 async fn invoke(st: &AppState, hook: &Hook, stage: &str, request_id: &str, data: Value) -> Call {
     let start = Instant::now();
@@ -94,7 +123,9 @@ async fn invoke(st: &AppState, hook: &Hook, stage: &str, request_id: &str, data:
         let signature = format!("t={timestamp},v1={}", hex::encode(mac.finalize().into_bytes()));
         let url = reqwest::Url::parse(&hook.url)?;
         let client = crate::secrets::adapters::webhook_client(&url, hook.allow_private, &st.egress).await?;
-        let mut response = client.post(url).header("content-type", "application/json")
+        // Replaces the client's fixed 10 s. The outer deadline, which starts
+        // earlier and reports "timeout", must expire first.
+        let mut response = client.post(url).timeout(Duration::from_millis(hook.timeout_ms.clamp(1, 30000) as u64 + 1000)).header("content-type", "application/json")
             .header("x-tokomotive-hook", &hook.name)
             .header("x-tokomotive-signature", signature).body(body).send().await?;
         let status = response.status().as_u16();
@@ -434,7 +465,7 @@ impl Session {
             return Response::from_parts(parts, Body::from(bytes));
         };
         for hook in c.hooks.iter().filter(|h| h.post_response) {
-            let data = json!({"request":c.request,"body":value,"status":parts.status.as_u16()});
+            let data = response_data(&c.request, &value, parts.status.as_u16());
             let call = call(&c.st, hook, "post_response", &c.request_id, data).await;
             match call.decision {
                 Some(Decision::Modify { patch }) => merge_patch(&mut value, &patch),
@@ -472,24 +503,12 @@ impl Session {
             tracing::warn!("Hook Ledger link failed");
         }
         for hook in c.hooks.iter().filter(|h| h.event) {
-            let mut data = json!({"ledger_id":id,"ledger":entry});
+            let mut data = event_data(id, entry);
             if self.0.lock().unwrap().body_rejected {
                 data["body_omitted"] = "rejected".into();
             } else if hook.include_bodies {
-                data["request"] = if c.request["body"].to_string().len() <= RESPONSE_LIMIT {
-                    c.request["body"].clone()
-                } else {
-                    Value::Null
-                };
-                data["response"] = self
-                    .0
-                    .lock()
-                    .unwrap()
-                    .response
-                    .clone()
-                    .unwrap_or(Value::Null);
-                data["bodies_omitted_over_cap"] =
-                    Value::Bool(data["request"].is_null() || data["response"].is_null());
+                let response = self.0.lock().unwrap().response.clone();
+                event_bodies(&mut data, &c.request["body"], response);
             }
             c.st.hooks
                 .enqueue(c.st.clone(), hook.clone(), c.request_id.clone(), id, data);

@@ -121,7 +121,7 @@ impl Engine {
                 "Text limit must be 1 to 16777216 bytes."
             );
             ensure!(
-                set.rules.len() <= MAX_RULES && rules.len() + set.rules.len() <= 256,
+                set.rules.len() <= MAX_RULES && rules.len() + set.rules.len() <= MAX_COMBINED_RULES,
                 "Too many rules."
             );
             ensure!(
@@ -302,6 +302,8 @@ impl Engine {
 pub const MAX_TEXT_LIMIT: usize = 16 * DEFAULT_TEXT_LIMIT;
 /// The largest number of rules in one rule set.
 pub const MAX_RULES: usize = 64;
+/// The largest number of rules that one request can combine from rule sets.
+pub const MAX_COMBINED_RULES: usize = 256;
 
 /// An empty hook URL, or an HTTP(S) URL with a host and no credentials.
 pub fn valid_hook_url(url: &str) -> bool {
@@ -430,7 +432,7 @@ fn detector_pattern(name: &str) -> Result<String> {
         "email" => r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
         "phone" => r"\+[1-9][0-9]{6,14}\b",
         "credit_card" => r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
-        "secret" => r"(?:sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{30,}|xox[bp]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
+        "secret" => r"(?:sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{30,}|xox[bp]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----(?:(?s:.)*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----)?|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
         _ => bail!("Unknown detector."),
     }.into())
 }
