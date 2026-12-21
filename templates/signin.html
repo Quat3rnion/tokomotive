@@ -17,4 +17,6 @@
     <button>Connect</button>
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>
+  <form method="post" action="/admin/providers/{{ name }}/{{ path }}/start" hx-post="/admin/providers/{{ name }}/{{ path }}/start" hx-target="closest .signin" hx-swap="innerHTML"><button class="ghost">Sign in again</button><div class="form-error" role="alert" tabindex="-1"></div></form>
+  <button type="button" class="ghost" onclick="this.closest('.signin').replaceChildren()">Cancel</button>
 </div>

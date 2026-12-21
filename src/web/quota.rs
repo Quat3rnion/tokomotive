@@ -96,6 +96,11 @@ pub async fn views(
             .into_iter()
             .take(limit as usize)
         {
+            let failure = if st.secrets.get(&p.name, &reference).is_some() {
+                "secret unavailable; the last good value is kept in memory. Check the Secret store."
+            } else {
+                "secret unavailable. No value was read yet. Requests cannot use this key. Check the Secret store and the reference."
+            };
             views.push(AccountView {
                 provider: p.name.clone(),
                 key: reference,
@@ -103,7 +108,7 @@ pub async fn views(
                 reason: "secret unavailable".into(),
                 until: None,
                 skipped: false,
-                failure: Some("secret unavailable; the last good value is kept in memory".into()),
+                failure: Some(failure.into()),
                 failure_at: None,
                 windows: vec![],
             });

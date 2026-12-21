@@ -49,7 +49,7 @@ GET /admin/provider-form?type=ID&name= returns it for the picker.
     </div>
   </div>
   <div class="row">
-    <div class="field grow"><label for="np-key">API key{% if form.cat() != "api_key" %} (optional){% endif %}</label><input id="np-key" type="password" name="api_key" autocomplete="off" spellcheck="false" aria-describedby="np-key-help"><p class="hint" id="np-key-help">{{ form.t.key_help }} You can write env:NAME to read the key from an environment variable. You can add more keys later.</p>{% if !form.t.docs.is_empty() %}<p class="hint"><a href="{{ form.t.docs }}" target="_blank" rel="noopener noreferrer">Where to get a key (opens in a new tab)</a></p>{% endif %}</div>
+    <div class="field grow"><label for="np-key">API key{% if form.cat() != "api_key" %} (optional){% endif %}</label><input id="np-key" type="password" name="api_key" autocomplete="off" spellcheck="false" aria-describedby="np-key-help"><p class="hint" id="np-key-help">{{ form.t.key_help }} {% if form.owner() %}You can write env:NAME to read the key from an environment variable. {% endif %}You can add more keys later.</p>{% if !form.t.docs.is_empty() %}<p class="hint"><a href="{{ form.t.docs }}" target="_blank" rel="noopener noreferrer">Where to get a key (opens in a new tab)</a></p>{% endif %}</div>
   </div>
   {% if form.owner() %}{% include "secret_picker.html" %}{% endif %}
   {% if form.cat() == "custom" %}
@@ -79,7 +79,7 @@ GET /admin/provider-form?type=ID&name= returns it for the picker.
 
   {% if form.cat() == "vertex" || form.cat() == "vertex_sa" %}
   <div class="row">
-    <div class="field"><label for="np-project">Project ID</label><input id="np-project" name="project_id" required pattern="[a-z][a-z0-9-]{4,28}[a-z0-9]" autocomplete="off" spellcheck="false" aria-describedby="np-project-help"><p class="hint" id="np-project-help">The Google Cloud project ID, for example my-project-123.</p></div>
+    <div class="field"><label for="np-project">Project ID</label><input id="np-project" name="project_id" required pattern="[a-z][a-z0-9\-]{4,28}[a-z0-9]" autocomplete="off" spellcheck="false" aria-describedby="np-project-help"><p class="hint" id="np-project-help">The Google Cloud project ID, for example my-project-123.</p></div>
     <div class="field"><label for="np-region">Region</label><input id="np-region" name="region" value="global" required autocomplete="off" spellcheck="false" aria-describedby="np-region-help"><p class="hint" id="np-region-help">Use global, or a region such as us-central1.</p></div>
   </div>
   {% endif %}
@@ -124,7 +124,7 @@ GET /admin/provider-form?type=ID&name= returns it for the picker.
   <div class="form-error" role="alert" tabindex="-1"></div>
   <div class="row np-submit">
     <button{% if form.signin() %} data-busy="Adding..."{% endif %}>{% if form.signin() %}Add and sign in{% else %}Add provider{% endif %}</button>
-    {% if form.signin() %}<p class="hint">{% if form.t.device %}Next, you sign in with a device code on the Provider site.{% else if form.cat() == "vertex" || form.t.auth_name() == "gemini_cli" || form.t.auth_name() == "claude" || form.t.auth_name() == "chatgpt" %}Next, you open the sign-in page and paste the result here.{% endif %}</p>{% endif %}
+    {% if form.signin() %}<p class="hint">{% if form.cat() == "hugging_face" %}Next, you sign in with a device code on the Provider site. With a CIMD address, you open the sign-in page and paste the result here.{% else if form.t.device %}Next, you sign in with a device code on the Provider site.{% else if form.cat() == "vertex" || form.t.auth_name() == "gemini_cli" || form.t.auth_name() == "claude" || form.t.auth_name() == "chatgpt" %}Next, you open the sign-in page and paste the result here.{% endif %}</p>{% endif %}
   </div>
 </form>
 <div class="signin" id="np-signin"></div>

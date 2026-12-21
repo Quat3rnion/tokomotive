@@ -1,4 +1,5 @@
 //! Operator-only OAuth forms. No response includes credential material.
+use super::settings::card_path;
 use super::*;
 use crate::oauth::Flow;
 
@@ -38,7 +39,7 @@ async fn refresh(_: Admin, State(st): State<AppState>, Path(name): Path<String>)
     let result = st.oauth.refresh_now(&name, flow).await;
     st.oauth.emit_refresh_events(&st).await;
     match result {
-        Ok(()) => saved("/admin/providers", "Sign-in refreshed."),
+        Ok(()) => saved(&card_path(&name), &format!("Sign-in of {name} refreshed.")),
         Err(e) if e.is::<crate::oauth::RefreshRetrying>() => {
             form_error("Sign-in refresh is retrying. Wait for the next scheduled retry.")
         }
@@ -77,15 +78,26 @@ async fn configure(
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
-    if st.oauth.configure(&name, flow, options).await.is_err() {
-        return form_error(
+    if let Err(e) = st.oauth.configure(&name, flow, options).await {
+        return field_error(
+            client_field(&e.to_string()),
             "Check the client ID, secret and tenant settings. For CIMD, use the public HTTPS metadata URL with no saved secret.",
         );
     }
     saved(
-        "/admin/providers",
-        "OAuth client saved. Sign in to connect.",
+        &card_path(&name),
+        &format!("OAuth client of {name} saved. Sign in to connect."),
     )
+}
+/// The field that the fixed manager message is about.
+fn client_field(message: &str) -> &'static str {
+    if message.contains("client secret") {
+        "client_secret"
+    } else if message.contains("tenant") || message.contains("Enterprise") {
+        "tenant"
+    } else {
+        "client_id"
+    }
 }
 #[derive(Deserialize)]
 struct ServiceAccountForm {
@@ -106,12 +118,15 @@ async fn service_account(
         .await
         .is_err()
     {
-        return form_error("Check the service-account JSON key and its Google Cloud permissions.");
+        return field_error(
+            "service_account",
+            "Check the service-account JSON key and its Google Cloud permissions, then save it again. The saved login did not change.",
+        );
     }
     crate::quota::emit_health_events(&st).await;
     saved(
-        "/admin/providers",
-        "Service-account key saved and connected.",
+        &card_path(&name),
+        &format!("Service-account key of {name} saved and connected."),
     )
 }
 #[derive(Template)]
@@ -158,22 +173,33 @@ async fn begin(st: AppState, name: String, flow: Flow, path: &'static str) -> Re
         Err(_) => bad("Cannot start sign-in for this Provider. Reload the page and try again."),
     }
 }
-async fn start(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
-    start_panel(st, name).await
+async fn start(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    start_panel(st, name, !headers.contains_key("hx-request")).await
 }
 /// The sign-in panel of a Provider: a device code or the sign-in link.
-pub(super) async fn start_panel(st: AppState, name: String) -> Response {
+pub(super) async fn start_panel(st: AppState, name: String, manual: bool) -> Response {
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
-    if flow.device() {
-        begin_device(st, name, flow, "oauth").await
+    if st.oauth.device_signin(&name, flow).await.unwrap_or(true) && flow.device() {
+        begin_device(st, name, flow, "oauth", manual).await
     } else {
         begin(st, name, flow, "oauth").await
     }
 }
-async fn usage_start(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
-    begin_device(st, name, Flow::Codex, "usage").await
+async fn usage_start(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let manual = !headers.contains_key("hx-request");
+    begin_device(st, name, Flow::Codex, "usage", manual).await
 }
 async fn paste(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let Some(flow) = flow(&st, &name) else {
@@ -192,9 +218,20 @@ struct DevicePage {
     device: crate::oauth::DeviceStatus,
     paste: bool,
 }
-async fn begin_device(st: AppState, name: String, flow: Flow, path: &'static str) -> Response {
+async fn begin_device(
+    st: AppState,
+    name: String,
+    flow: Flow,
+    path: &'static str,
+    manual: bool,
+) -> Response {
     match st.oauth.start_device(&name, flow).await {
         Ok(device) => {
+            if manual {
+                st.oauth
+                    .set_manual_device(&name, flow, &device.attempt)
+                    .await;
+            }
             let state = st.clone();
             let provider = name.clone();
             let attempt = device.attempt.clone();
@@ -240,10 +277,18 @@ async fn device_progress(
     path: &'static str,
     attempt: String,
 ) -> Response {
+    if st
+        .oauth
+        .check_manual_device(&name, flow, &attempt)
+        .await
+        .is_err()
+    {
+        tracing::warn!(provider = %name, "device status check failed");
+    }
     match st.oauth.device_status(&name, flow, &attempt).await {
         Ok(device) if device.state == "connected" => {
             crate::quota::emit_health_events(&st).await;
-            saved("/admin/providers", &format!("Provider {name} connected."))
+            saved(&card_path(&name), &format!("Provider {name} connected."))
         }
         Ok(device) => render(DevicePage {
             name,
@@ -294,7 +339,7 @@ async fn exchange(st: AppState, name: String, flow: Flow, callback: String) -> R
             if flow == Flow::OpenRouter {
                 tryr!(st.reload_settings().await);
             }
-            saved("/admin/providers", &format!("Provider {name} connected."))
+            saved(&card_path(&name), &format!("Provider {name} connected."))
         }
         // Never echo callback input or an issuer body. Log the fixed manager
         // message and show the Operator what to do.
@@ -328,10 +373,7 @@ async fn disconnect(_: Admin, State(st): State<AppState>, Path(name): Path<Strin
         return bad("This Provider does not use OAuth.");
     };
     tryr!(st.oauth.disconnect(&name, flow).await);
-    saved(
-        "/admin/providers",
-        &format!("Provider {name} disconnected."),
-    )
+    saved(&card_path(&name), &format!("Provider {name} disconnected."))
 }
 async fn usage_disconnect(
     _: Admin,
@@ -340,7 +382,7 @@ async fn usage_disconnect(
 ) -> Response {
     tryr!(st.oauth.disconnect(&name, Flow::Codex).await);
     saved(
-        "/admin/providers",
+        &card_path(&name),
         &format!("Usage login for {name} disconnected."),
     )
 }
@@ -350,16 +392,16 @@ async fn usage_disconnect(
 fn oauth_message(e: &str) -> &'static str {
     let has = |p: &str| e.contains(p);
     if has("state mismatch") || has("expired") || has("attempt") {
-        "This code is from an old or different sign-in attempt. Click Sign in again and paste the new result."
-    } else if has("callback") || has("Duplicate") {
+        "This code is from an old or different sign-in attempt. Start sign-in again and paste the new result."
+    } else if has("callback") || has("Duplicate") || has("Missing OAuth") {
         "This is not the expected sign-in result. Copy the full address from the browser after sign-in (or the code for Claude) and paste it again."
     } else if has("consent rejected") {
-        "Sign-in was cancelled or refused. Click Sign in again and allow access."
+        "Sign-in was cancelled or refused. Start sign-in again and allow access."
     } else if has("scope") {
-        "The account did not grant the required access. Click Sign in again and allow all requested access."
+        "The account did not grant the required access. Start sign-in again and allow all requested access."
     } else if has("does not match this Provider") {
         "This Provider uses a different sign-in. Reload the page and use its own Sign in button."
     } else {
-        "Sign-in failed. Click Sign in again. If it fails again, see the server log."
+        "Sign-in failed. Start sign-in again. If it fails again, see the server log."
     }
 }
