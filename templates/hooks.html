@@ -59,7 +59,7 @@
 <div class="field"><label class="check"><input type="checkbox" name="global">Global</label></div>
 <div class="field"><label for="a{{ h.id }}-route">Route</label>{% call picker::entity("a{}-route"|format(h.id), "route_name", "", "routes", routes, "No Route", false) %}</div>
 <div class="field"><label for="a{{ h.id }}-team">Team</label>{% call picker::entity("a{}-team"|format(h.id), "team_name", "", "teams", teams, "No Team", false) %}</div>
-<div class="field"><label for="a{{ h.id }}-key">Virtual Key</label><select id="a{{ h.id }}-key" name="key_id"><option value="">No Virtual Key</option>{% for k in keys %}{% if k.revoked_at.is_none() %}<option value="{{ k.id }}">{{ k.user }} / {{ k.label }} (#{{ k.id }})</option>{% endif %}{% endfor %}</select></div>
+<div class="field"><label for="a{{ h.id }}-key">Virtual Key</label>{% call picker::entity_id("a{}-key"|format(h.id), "key_id", "", "keys", key_choices, "No Virtual Key", false) %}</div>
 </div><button>Add attachment</button></form>
 <form method="post" action="/admin/hooks/{{ h.id }}/test" class="stack subform" hx-post="/admin/hooks/{{ h.id }}/test" hx-target="#test-{{ h.id }}" hx-swap="innerHTML">
 <input type="hidden" name="expect" value="{{ h.name }}">

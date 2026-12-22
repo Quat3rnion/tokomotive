@@ -5,7 +5,7 @@
 <div class="panel narrow">
   <p class="muted">Tokomotive</p>
   <h1>Log in</h1>
-  {% if let Some(label) = sso %}<p><a class="btn" href="/admin/oidc/start">Sign in with {{ label }}</a></p>{% endif %}
+  {% if let Some(label) = sso %}<p><a class="btn" href="/admin/oidc/start{% if !next.is_empty() %}?next={{ next|urlencode_strict }}{% endif %}">Sign in with {{ label }}</a></p>{% endif %}
   <form method="post" action="/admin/login" class="stack" data-plain>
     {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
     <label>Username <input name="username" value="{{ username }}" autocomplete="username" maxlength="64"></label>

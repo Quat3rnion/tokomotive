@@ -10,6 +10,7 @@ use crate::guardrails::{
     Action, DETECTORS, Direction, Engine, Kind, MAX_COMBINED_RULES, MAX_RULES, MAX_TEXT_LIMIT,
     Rule, RuleError, RuleSet, compile_rule, valid_hook_url,
 };
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -627,7 +628,7 @@ struct Page {
     detectors: &'static [Detector],
     routes: Option<Vec<db::ControlChoice>>,
     teams: Option<Vec<db::ControlChoice>>,
-    keys: Vec<db::KeyRow>,
+    key_choices: Vec<(i64, String)>,
 }
 
 /// The page, with the typed values of a failed save in its form.
@@ -669,7 +670,7 @@ async fn render_page(st: &AppState, draft: Option<Editor>) -> Response {
         detectors: &DETECTOR_INFO,
         routes: tryr!(db::small_choices(&st.db, "routes").await),
         teams: tryr!(db::small_choices(&st.db, "teams").await),
-        keys: tryr!(db::list_keys(&st.db).await),
+        key_choices: key_choices(tryr!(db::list_keys(&st.db).await)),
     });
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -806,63 +807,125 @@ const OVER_LIMIT: &str = "This change would apply more than 256 rules to one req
 /// set_id, route, team_id, key_id.
 type AttachmentRow = (i64, Option<String>, Option<i64>, Option<i64>);
 
+/// The rule sets of each attachment target, as one bit per set (there are at
+/// most 64 sets).
+struct Targets {
+    /// The bit and the rule count of each set. A disabled set counts no rules.
+    sets: HashMap<i64, (u64, usize)>,
+    /// The set combinations of the Routes, and 0 for a request without one.
+    routes: HashSet<u64>,
+    teams: HashMap<i64, u64>,
+    keys: HashMap<i64, u64>,
+}
+
+impl Targets {
+    async fn load(c: &mut sqlx::SqliteConnection) -> anyhow::Result<Self> {
+        let sizes: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id,CASE WHEN enabled THEN json_array_length(rules) ELSE 0 END FROM guardrail_sets ORDER BY id",
+        )
+        .fetch_all(&mut *c)
+        .await?;
+        let sets: HashMap<i64, (u64, usize)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, (id, n))| (*id, (1 << i, *n as usize)))
+            .collect();
+        let attachments: Vec<AttachmentRow> =
+            sqlx::query_as("SELECT set_id,route,team_id,key_id FROM guardrail_attachments")
+                .fetch_all(&mut *c)
+                .await?;
+        let (mut routes, mut teams, mut keys) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for (set, route, team, key) in attachments {
+            let set = sets[&set].0;
+            if let Some(route) = route {
+                *routes.entry(route).or_insert(0) |= set;
+            } else if let Some(team) = team {
+                *teams.entry(team).or_insert(0) |= set;
+            } else if let Some(key) = key {
+                *keys.entry(key).or_insert(0) |= set;
+            }
+        }
+        Ok(Self {
+            sets,
+            routes: routes.into_values().chain([0]).collect(),
+            teams,
+            keys,
+        })
+    }
+
+    /// True when the sets of `union` have more rules than the Proxy accepts.
+    fn too_many_rules(&self, union: u64) -> bool {
+        self.sets
+            .values()
+            .filter(|(bit, _)| union & bit != 0)
+            .map(|(_, n)| n)
+            .sum::<usize>()
+            > MAX_COMBINED_RULES
+    }
+}
+
 /// True when a request that uses rule set `set_id` would combine more rules
 /// than the Proxy accepts. A request has at most one Route, and the Team
 /// and Virtual Key of its caller.
 async fn over_rule_limit(c: &mut sqlx::SqliteConnection, set_id: i64) -> anyhow::Result<bool> {
-    use std::collections::{HashMap, HashSet};
-    let sizes: Vec<(i64, i64)> =
-        sqlx::query_as(
-            "SELECT id,CASE WHEN enabled THEN json_array_length(rules) ELSE 0 END FROM guardrail_sets ORDER BY id",
-        )
-            .fetch_all(&mut *c)
-            .await?;
-    // One bit per rule set: there are at most 64.
-    let bit: HashMap<i64, u64> = sizes
-        .iter()
-        .enumerate()
-        .map(|(i, (id, _))| (*id, 1 << i))
-        .collect();
-    let attachments: Vec<AttachmentRow> =
-        sqlx::query_as("SELECT set_id,route,team_id,key_id FROM guardrail_attachments")
-            .fetch_all(&mut *c)
-            .await?;
-    let (mut routes, mut teams, mut keys) = (HashMap::new(), HashMap::new(), HashMap::new());
-    for (set, route, team, key) in attachments {
-        let set = bit[&set];
-        if let Some(route) = route {
-            *routes.entry(route).or_insert(0) |= set;
-        } else if let Some(team) = team {
-            *teams.entry(team).or_insert(0) |= set;
-        } else if let Some(key) = key {
-            *keys.entry(key).or_insert(0) |= set;
-        }
-    }
-    let mut callers: HashSet<u64> = teams.values().copied().chain([0]).collect();
+    let t = Targets::load(c).await?;
+    let mut callers: HashSet<u64> = t.teams.values().copied().chain([0]).collect();
     let live: Vec<(i64, Option<i64>)> = sqlx::query_as(
         "SELECT k.id,u.team_id FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.revoked_at IS NULL",
     )
     .fetch_all(&mut *c)
     .await?;
     for (key, team) in live {
-        let team = team.and_then(|t| teams.get(&t)).copied().unwrap_or(0);
-        callers.insert(team | keys.get(&key).copied().unwrap_or(0));
+        let team = team.and_then(|id| t.teams.get(&id)).copied().unwrap_or(0);
+        callers.insert(team | t.keys.get(&key).copied().unwrap_or(0));
     }
-    let routes: HashSet<u64> = routes.into_values().chain([0]).collect();
-    let changed = bit[&set_id];
-    Ok(routes.iter().any(|r| {
-        callers.iter().any(|c| {
-            let union = r | c;
-            union & changed != 0
-                && sizes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| union & (1 << i) != 0)
-                    .map(|(_, (_, n))| *n as usize)
-                    .sum::<usize>()
-                    > MAX_COMBINED_RULES
-        })
+    let changed = t.sets[&set_id].0;
+    Ok(t.routes.iter().any(|r| {
+        callers
+            .iter()
+            .any(|c| (r | c) & changed != 0 && t.too_many_rules(r | c))
     }))
+}
+
+/// The form error for `rule_limit_exceeded`.
+#[allow(dead_code)] // For the Users and Keys handlers.
+pub(crate) const RULE_LIMIT_MESSAGE: &str = "This change would apply more than 256 Guardrail rules to one request. Remove rules, or remove a rule set attachment on the Guardrails page.";
+
+/// True when a caller of Team `team_id` with Virtual Key `key_id` would
+/// combine more rules than the Proxy accepts, on any Route or without one.
+/// Call it in the transaction that changes the caller, before the commit.
+#[allow(dead_code)] // For the Users and Keys handlers.
+pub(crate) async fn rule_limit_exceeded(
+    c: &mut sqlx::SqliteConnection,
+    team_id: Option<i64>,
+    key_id: Option<i64>,
+) -> anyhow::Result<bool> {
+    let t = Targets::load(c).await?;
+    let caller = team_id
+        .and_then(|id| t.teams.get(&id))
+        .copied()
+        .unwrap_or(0)
+        | key_id.and_then(|id| t.keys.get(&id)).copied().unwrap_or(0);
+    Ok(t.routes.iter().any(|r| t.too_many_rules(r | caller)))
+}
+
+/// The first choices of a Virtual Key picker: the active keys, with the text
+/// of `GET /admin/search/keys` (pickers.rs).
+pub(super) fn key_choices(keys: Vec<db::KeyRow>) -> Vec<(i64, String)> {
+    keys.into_iter()
+        .filter(|k| k.revoked_at.is_none())
+        .map(|k| (k.id, format!("{} ({}) - {}", k.label, k.prefix, k.user)))
+        .collect()
+}
+
+/// True when `id` names a Virtual Key that is not revoked.
+pub(super) async fn active_key(c: impl sqlx::SqliteExecutor<'_>, id: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM virtual_keys WHERE id=? AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(c)
+    .await?)
 }
 
 /// The hidden `expect` field: the name that the form was rendered with.
@@ -958,6 +1021,11 @@ async fn attach(
     };
     if f.expect.is_some_and(|e| e != name) {
         return form_error(STALE);
+    }
+    if let Some(key_id) = key_id
+        && !tryr!(active_key(&mut *tx, key_id).await)
+    {
+        return field_error("key_id", "Select a listed Virtual Key.");
     }
     let result = sqlx::query(
         "INSERT INTO guardrail_attachments(set_id,route,team_id,key_id) VALUES(?,?,?,?)",
@@ -1108,4 +1176,57 @@ async fn test(_: Admin, State(st): State<AppState>, Form(f): Form<TestForm>) -> 
         })
         .collect();
     Html(tryr!(TestResult { verdict, hits }.render())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rule_limit_counts_the_route_team_and_key_sets_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::connect(&format!("sqlite://{}/db.sqlite", dir.path().display()))
+            .await
+            .unwrap();
+        let mut c = db.acquire().await.unwrap();
+        // Sets 1 to 3 have 100 rules each; set 4 has 100 rules and is disabled.
+        let rules = serde_json::to_string(&vec![0; 100]).unwrap();
+        for (id, enabled) in [(1, true), (2, true), (3, true), (4, false)] {
+            sqlx::query("INSERT INTO guardrail_sets(id,name,rules,enabled) VALUES(?,?,?,?)")
+                .bind(id)
+                .bind(id.to_string())
+                .bind(&rules)
+                .bind(enabled)
+                .execute(&mut *c)
+                .await
+                .unwrap();
+        }
+        for sql in [
+            "INSERT INTO teams(id,name,created_at) VALUES(1,'t',0)",
+            "INSERT INTO users(id,name,created_at) VALUES(1,'u',0)",
+            "INSERT INTO virtual_keys(id,user_id,key_hash,prefix,created_at) VALUES(1,1,'h','p',0)",
+            "INSERT INTO routes(name,config_json) VALUES('chat','{}')",
+            "INSERT INTO guardrail_attachments(set_id,route) VALUES(1,'chat')",
+            "INSERT INTO guardrail_attachments(set_id,team_id) VALUES(2,1)",
+            "INSERT INTO guardrail_attachments(set_id,key_id) VALUES(4,1)",
+        ] {
+            sqlx::query(sql).execute(&mut *c).await.unwrap();
+        }
+        // 200 rules: the disabled set does not count.
+        assert!(!rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+        sqlx::query("INSERT INTO guardrail_attachments(set_id,key_id) VALUES(3,1)")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        // Route and key, or Route and Team: 200. All three: 300.
+        assert!(!rule_limit_exceeded(&mut c, None, Some(1)).await.unwrap());
+        assert!(!rule_limit_exceeded(&mut c, Some(1), None).await.unwrap());
+        assert!(rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+        // A set on two targets counts once.
+        sqlx::query("UPDATE guardrail_attachments SET set_id=2 WHERE set_id=3")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        assert!(!rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+    }
 }

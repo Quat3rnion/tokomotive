@@ -55,7 +55,7 @@ struct Page {
     attachments: Vec<Attachment>,
     routes: Option<Vec<db::ControlChoice>>,
     teams: Option<Vec<db::ControlChoice>>,
-    keys: Vec<db::KeyRow>,
+    key_choices: Vec<(i64, String)>,
     pager: Pager,
 }
 async fn page(
@@ -93,7 +93,7 @@ async fn page(
         attachments,
         routes: tryr!(db::small_choices(&st.db, "routes").await),
         teams: tryr!(db::small_choices(&st.db, "teams").await),
-        keys: tryr!(db::list_keys(&st.db).await),
+        key_choices: guardrails::key_choices(tryr!(db::list_keys(&st.db).await)),
         pager,
     })
 }
@@ -342,6 +342,11 @@ async fn attach(
             Err(_) => return field_error("key_id", "Select a listed Virtual Key."),
         }
     };
+    if let Some(key_id) = key_id
+        && !tryr!(guardrails::active_key(&st.db, key_id).await)
+    {
+        return field_error("key_id", "Select a listed Virtual Key.");
+    }
     // One statement: the hook cannot change between the check and the write.
     let done = sqlx::query(
         "INSERT INTO hook_attachments(hook_id,route,team_id,key_id,global) SELECT h.id,?2,?3,?4,?5 FROM hooks h WHERE h.id=?1 AND (?6 IS NULL OR h.name=?6)",

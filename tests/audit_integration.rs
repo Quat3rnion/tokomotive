@@ -485,3 +485,119 @@ async fn single_sign_on_returns_to_the_requested_page() {
         );
     }
 }
+
+#[tokio::test]
+async fn attach_forms_reach_every_active_key_by_id() {
+    let a = app().await;
+    let mut keys = Vec::new();
+    for n in 0..201 {
+        keys.push(a.key("bulk", &format!("k{n:03}")).await);
+    }
+    let (first, last) = (keys[0], keys[200]);
+    let revoked = a.key("zed", "gone").await;
+    db::revoke_key(&a.st.db, revoked).await.unwrap();
+    let prefix: String = sqlx::query_scalar("SELECT prefix FROM virtual_keys WHERE id=?")
+        .bind(first)
+        .fetch_one(&a.st.db)
+        .await
+        .unwrap();
+    let set = a
+        .insert("INSERT INTO guardrail_sets(name,rules) VALUES('g','[]')")
+        .await;
+    let hook = a
+        .insert("INSERT INTO hooks(name,url,pre_request,post_response,event,secret,enabled) VALUES('h','https://example.invalid/h',1,0,0,'s',0)")
+        .await;
+
+    for (page, attach, table) in [
+        (
+            "/admin/guardrails",
+            format!("/admin/guardrails/{set}/attach"),
+            "guardrail_attachments",
+        ),
+        (
+            "/admin/hooks",
+            format!("/admin/hooks/{hook}/attach"),
+            "hook_attachments",
+        ),
+    ] {
+        let html = a.page(page).await;
+        assert!(
+            html.contains("data-kind=\"keys\" data-id-value data-endpoint=\"/admin/search/keys\""),
+            "{page}"
+        );
+        let option = format!("<option value=\"{first}\">k000 ({prefix}) - bulk</option>");
+        assert!(html.contains(&option), "{page}: {option}");
+        assert!(!html.contains(&format!("<option value=\"{revoked}\">")));
+
+        for bad in [revoked, 999_999] {
+            let r =
+                a.c.post(format!("{}{attach}", a.url))
+                    .header("cookie", SESSION)
+                    .header("origin", &a.url)
+                    .header("hx-request", "true")
+                    .form(&[("key_id", bad.to_string())])
+                    .send()
+                    .await
+                    .unwrap();
+            assert_eq!(r.status(), 400, "{page}: {bad}");
+            let body = r.text().await.unwrap();
+            assert!(
+                body.contains("data-field=\"key_id\">Select a listed Virtual Key."),
+                "{page}: {body}"
+            );
+        }
+        a.save(page, &attach, &[("key_id", &last.to_string())])
+            .await;
+        let attached: Vec<i64> = sqlx::query_scalar(&format!("SELECT key_id FROM {table}"))
+            .fetch_all(&a.st.db)
+            .await
+            .unwrap();
+        assert_eq!(attached, [last], "{page}");
+    }
+}
+
+#[tokio::test]
+async fn the_single_sign_on_link_keeps_the_requested_page() {
+    let a = app().await;
+    let (issuer, _) = identity_provider().await;
+    let r =
+        a.c.post(format!("{}/admin/settings/oidc", a.url))
+            .header("cookie", SESSION)
+            .header("origin", &a.url)
+            .form(&[
+                ("issuer", issuer.as_str()),
+                ("public_base_url", &a.url),
+                ("client_id", "dashboard"),
+                ("client_secret", "secret"),
+                ("scopes", "openid"),
+                ("button_label", "SSO"),
+                ("enabled", "on"),
+                ("allow_private", "on"),
+                ("default_role", "deny"),
+                ("groups_claim", "groups"),
+                ("token_auth", "client_secret_basic"),
+            ])
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 303, "{}", r.text().await.unwrap());
+    let login = |query: &'static str| {
+        let a = &a;
+        async move {
+            a.c.get(format!("{}/admin/login{query}", a.url))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let html = login("?next=%2Fadmin%2Fledger%3Fprovider%3Dp").await;
+    assert!(
+        html.contains("href=\"/admin/oidc/start?next=%2Fadmin%2Fledger%3Fprovider%3Dp\""),
+        "{html}"
+    );
+    let html = login("").await;
+    assert!(html.contains("href=\"/admin/oidc/start\""), "{html}");
+}

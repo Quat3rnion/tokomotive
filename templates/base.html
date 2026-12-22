@@ -1506,6 +1506,8 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       close();
     };
     const setValue = (v, id) => {
+      // A label can start with a space (a key without a label): compare trimmed text.
+      v = v.trim();
       input.value = v;
       committed = v;
       committedId = id;

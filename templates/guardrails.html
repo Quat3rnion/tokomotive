@@ -83,7 +83,7 @@
 <div class="fields">
 <div class="field"><label for="a{{ id }}-route">Route</label>{% call picker::entity("a{}-route"|format(id), "route_name", "", "routes", routes, "No Route", false) %}</div>
 <div class="field"><label for="a{{ id }}-team">Team</label>{% call picker::entity("a{}-team"|format(id), "team_name", "", "teams", teams, "No Team", false) %}</div>
-<div class="field"><label for="a{{ id }}-key">Virtual Key</label><select id="a{{ id }}-key" name="key_id"><option value="">No Virtual Key</option>{% for k in keys %}{% if k.revoked_at.is_none() %}<option value="{{ k.id }}">{{ k.user }} / {{ k.label }} (#{{ k.id }})</option>{% endif %}{% endfor %}</select></div>
+<div class="field"><label for="a{{ id }}-key">Virtual Key</label>{% call picker::entity_id("a{}-key"|format(id), "key_id", "", "keys", key_choices, "No Virtual Key", false) %}</div>
 </div>
 <button>Add attachment</button></form>
 <form action="/admin/guardrails/{{ id }}/delete" method="post" class="subform" data-confirm="Delete rule set {{ ed.title }} and its attachments?"><input type="hidden" name="expect" value="{{ ed.title }}"><button class="danger ghost">Delete rule set</button></form>

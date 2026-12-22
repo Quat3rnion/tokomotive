@@ -683,6 +683,13 @@ async fn browser_scripts() {
     for n in 0..20 {
         a.user(&format!("zz-{n:02}"), Some(team)).await;
     }
+    // A rule set and a Hook for the attach forms.
+    for sql in [
+        "INSERT INTO guardrail_sets(name,rules) VALUES('shell-set','[]')",
+        "INSERT INTO hooks(name,url,pre_request,post_response,event,secret,enabled) VALUES('shell-hook','https://example.invalid/h',1,0,0,'s',0)",
+    ] {
+        sqlx::query(sql).execute(&a.st.db).await.unwrap();
+    }
     let url = a.url.clone();
     let cookie = a.cookie.clone();
     let status = tokio::task::spawn_blocking(move || {

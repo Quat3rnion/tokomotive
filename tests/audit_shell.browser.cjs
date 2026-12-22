@@ -502,6 +502,24 @@ async function main() {
     assert.equal(await page.locator('.flash').count(), 0);
   });
 
+  for (const path of ['/admin/guardrails', '/admin/hooks']) {
+    await check(`GH-09 attach a key found by its prefix on ${path}`, path, async page => {
+      const found = await page.request.get(`${base}/admin/search/keys?q=Bob`, { headers: { accept: 'application/json' } });
+      const [key] = await found.json();
+      const prefix = key.label.match(/\(([^)]+)\)/)[1];
+      const form = page.locator('form[action$="/attach"]').first();
+      const input = form.getByRole('combobox', { name: 'Virtual Key' });
+      await input.pressSequentially(prefix);
+      await page.waitForFunction(() => document.querySelectorAll('.cb-pop:not([hidden]) li[role=option]').length === 1);
+      await listed(page).first().click();
+      await leave(page);
+      assert.equal(await input.evaluate(i => i.validationMessage), '');
+      assert.equal(await form.locator('input[type=hidden][name=key_id]').inputValue(), String(key.id));
+      await Promise.all([page.waitForEvent('load'), form.getByRole('button', { name: 'Add attachment' }).click()]);
+      assert.match(await page.locator('.flash').innerText(), new RegExp(`attached to Virtual Key #${key.id}\\.`));
+    });
+  }
+
   await browser.close();
   assert.deepEqual(failures, []);
 }
