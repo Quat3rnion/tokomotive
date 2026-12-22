@@ -343,6 +343,11 @@ fn trusted_resource(value: &str, hosts: &[String], version: Option<&str>) -> Res
     }
     Ok(base)
 }
+/// A paste that could not be read as a sign-in result. The attempt stays
+/// open, so the Operator can paste again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UnreadablePaste(&'static str);
 fn has_scope(scope: &str) -> bool {
     scope.split_whitespace().any(|s| s == SHARING_SCOPE)
 }
@@ -379,7 +384,7 @@ impl Attempt {
         }
         let input = input.trim();
         if input.len() > 16_384 {
-            bail!("Invalid OAuth callback");
+            return Err(UnreadablePaste("Invalid OAuth callback").into());
         }
         let mut params = HashMap::new();
         if flow == Flow::GeminiCli
@@ -388,7 +393,7 @@ impl Attempt {
             && !input.starts_with("http://")
         {
             if input.is_empty() || input.len() > 8192 {
-                bail!("Missing OAuth code");
+                return Err(UnreadablePaste("Missing OAuth code").into());
             }
             return Ok((
                 input.into(),
@@ -398,25 +403,25 @@ impl Attempt {
         if !input.starts_with("https://") && !input.starts_with("http://") {
             if flow == Flow::OpenRouter && !input.contains('#') {
                 if input.is_empty() || input.len() > 8192 {
-                    bail!("Missing OAuth code");
+                    return Err(UnreadablePaste("Missing OAuth code").into());
                 }
                 return Ok((input.into(), String::new()));
             }
             let (code, state) = input
                 .split_once('#')
-                .context("Missing OAuth code or state")?;
+                .ok_or(UnreadablePaste("Missing OAuth code or state"))?;
             params.insert("code".to_owned(), code.to_owned());
             params.insert("state".to_owned(), state.to_owned());
         } else {
             let url =
-                reqwest::Url::parse(input).map_err(|_| anyhow::anyhow!("Invalid callback URL"))?;
+                reqwest::Url::parse(input).map_err(|_| UnreadablePaste("Invalid callback URL"))?;
             if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-                bail!("Invalid callback URL");
+                return Err(UnreadablePaste("Invalid callback URL").into());
             }
             if !matches!(flow, Flow::Chatgpt | Flow::Codex) {
                 let expected = reqwest::Url::parse(self.redirect)?;
                 if url.origin() != expected.origin() || url.path() != expected.path() {
-                    bail!("Invalid callback URL");
+                    return Err(UnreadablePaste("Invalid callback URL").into());
                 }
             } else if url.scheme() != "http"
                 || !matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
@@ -428,11 +433,11 @@ impl Attempt {
                     }
                 || url.path() != "/auth/callback"
             {
-                bail!("Invalid callback URL");
+                return Err(UnreadablePaste("Invalid callback URL").into());
             }
             for (k, v) in url.query_pairs() {
                 if params.insert(k.into_owned(), v.into_owned()).is_some() {
-                    bail!("Duplicate callback parameter");
+                    return Err(UnreadablePaste("Duplicate callback parameter").into());
                 }
             }
         }
@@ -445,7 +450,7 @@ impl Attempt {
         let code = params
             .get("code")
             .filter(|s| !s.is_empty() && s.len() <= 8192)
-            .context("Missing OAuth code")?
+            .ok_or(UnreadablePaste("Missing OAuth code"))?
             .clone();
         let client = match flow {
             Flow::Claude => CLAUDE_CLIENT.into(),
@@ -463,7 +468,7 @@ impl Attempt {
                 self.client_id
                     .as_ref()
                     .or(received)
-                    .context("Missing OAuth client ID")?
+                    .ok_or(UnreadablePaste("Missing OAuth client ID"))?
                     .clone()
             }
             _ => self.client_id.clone().unwrap_or_default(),
@@ -609,6 +614,18 @@ impl OAuthManager {
             self.flight(name, Flow::KimiCode).await,
             self.flight(name, Flow::GeminiCli).await,
         ]
+    }
+    /// Drop the in-memory state of a deleted or renamed Provider, so that an
+    /// old sign-in cannot connect a new Provider of the same name. The caller
+    /// holds `provider_write`.
+    pub(crate) async fn forget_provider(&self, name: &str) {
+        self.pending.lock().await.retain(|(n, _), _| n != name);
+        self.devices.lock().await.retain(|(n, _), _| n != name);
+        self.forget_usage(name).await;
+    }
+    /// Read the plan usage again on the next request.
+    pub(crate) async fn forget_usage(&self, name: &str) {
+        self.usage_cache.lock().await.remove(name);
     }
     async fn load(&self, name: &str, flow: Flow) -> Result<Saved> {
         let text: Option<String> =
@@ -982,19 +999,31 @@ impl OAuthManager {
         let token = c.access_token.clone();
         s.last_error = None;
         self.refresh_succeeded(name, flow, &mut s).await?;
-        self.recover_health(name, flow).await?;
+        self.recover_health(name, flow).await;
         Ok(token)
     }
     // A separate Codex usage login must not re-enable ChatGPT inference.
-    async fn recover_health(&self, name: &str, flow: Flow) -> Result<()> {
-        let auth: Option<String> = sqlx::query_scalar("SELECT auth FROM providers WHERE name=?")
-            .bind(name)
-            .fetch_optional(&self.db)
-            .await?;
-        if auth.as_deref() == Some(flow.as_str()) {
-            crate::quota::recover_credentials(&self.db, name, "signin").await?;
+    // The credential is committed before this runs, so a failure must not
+    // report that the sign-in or the refresh failed. Returns false then.
+    async fn recover_health(&self, name: &str, flow: Flow) -> bool {
+        let recovered = async {
+            let auth: Option<String> =
+                sqlx::query_scalar("SELECT auth FROM providers WHERE name=?")
+                    .bind(name)
+                    .fetch_optional(&self.db)
+                    .await?;
+            if auth.as_deref() == Some(flow.as_str()) {
+                crate::quota::recover_credentials(&self.db, name, "signin").await?;
+            }
+            anyhow::Ok(())
+        };
+        match recovered.await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, provider = %name, "account health was not updated");
+                false
+            }
         }
-        Ok(())
     }
     /// Serialize 401 health writes with refresh recovery. A late response for an
     /// older bearer cannot invalidate the current credential's account health.
@@ -1172,12 +1201,10 @@ impl OAuthManager {
             let parsed = a.callback(flow, callback, self.now());
             // Only a paste that is not a sign-in result keeps the attempt. A
             // wrong state, a refusal or an expiry ends it.
-            let spent = parsed.as_ref().err().is_none_or(|e| {
-                let e = e.to_string();
-                !["Invalid callback", "Missing OAuth", "Duplicate callback"]
-                    .iter()
-                    .any(|m| e.contains(m))
-            });
+            let spent = parsed
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.is::<UnreadablePaste>());
             let a = if spent {
                 pending.remove(&identity)
             } else {
@@ -1317,7 +1344,7 @@ impl OAuthManager {
             self.expiry_metric(name, flow, c.expires_at);
         }
         self.usage_cache.lock().await.remove(name);
-        self.recover_health(name, flow).await?;
+        self.recover_health(name, flow).await;
         Ok(())
     }
     async fn derive_inference(
@@ -1549,19 +1576,33 @@ impl OAuthManager {
         );
         Ok(status)
     }
-    /// Status requests are also heartbeats. If the panel goes away, polling
-    /// stops within 15 seconds (plus at most one bounded issuer request).
     /// Keep an attempt that has no heartbeat for later status checks.
     pub async fn set_manual_device(&self, name: &str, flow: Flow, attempt: &str) {
-        if let Some(a) = self
-            .devices
-            .lock()
-            .await
-            .get_mut(&(name.into(), flow))
-            .filter(|a| a.status.attempt == attempt)
-        {
+        let identity: Identity = (name.into(), flow);
+        let left = {
+            let mut devices = self.devices.lock().await;
+            let Some(a) = devices
+                .get_mut(&identity)
+                .filter(|a| a.status.attempt == attempt)
+            else {
+                return;
+            };
             a.manual = true;
-        }
+            a.status.expires_at - self.now()
+        };
+        // No heartbeat and no poll removes this attempt: end it at expiry.
+        let devices = self.devices.clone();
+        let attempt = attempt.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
+            let mut devices = devices.lock().await;
+            if devices
+                .get(&identity)
+                .is_some_and(|a| a.status.attempt == attempt)
+            {
+                devices.remove(&identity);
+            }
+        });
     }
     /// One poll on request, for an attempt without a heartbeat.
     pub async fn check_manual_device(&self, name: &str, flow: Flow, attempt: &str) -> Result<()> {
@@ -1578,6 +1619,8 @@ impl OAuthManager {
         }
         Ok(())
     }
+    /// Status requests are also heartbeats. If the panel goes away, polling
+    /// stops within 15 seconds (plus at most one bounded issuer request).
     pub async fn device_status(
         &self,
         name: &str,

@@ -122,22 +122,25 @@ async fn service_account(
     if flow(&st, &name) != Some(Flow::GoogleVertex) {
         return bad("This Provider does not use Vertex credentials.");
     }
-    if st
+    let Ok(healthy) = st
         .oauth
         .configure_service_account(&name, &form.service_account)
         .await
-        .is_err()
-    {
+    else {
         return field_error(
             "service_account",
             "Check the service-account JSON key and its Google Cloud permissions, then save it again. The saved login did not change.",
         );
-    }
+    };
     crate::quota::emit_health_events(&st).await;
-    saved(
-        &card_path(&headers, &name),
-        &format!("Service-account key of {name} saved and connected."),
-    )
+    let message = if healthy {
+        format!("Service-account key of {name} saved and connected.")
+    } else {
+        format!(
+            "Service-account key of {name} saved, but the account status was not updated. If the card shows the account as disabled, select Re-enable now."
+        )
+    };
+    saved(&card_path(&headers, &name), &message)
 }
 #[derive(Template)]
 #[template(path = "signin.html")]
@@ -370,7 +373,11 @@ async fn exchange(
         // message and show the Operator what to do.
         Err(e) => {
             tracing::warn!(error = %e, provider = %name, "OAuth sign-in failed");
-            bad(oauth_message(&e.to_string()))
+            bad(if e.is::<crate::oauth::UnreadablePaste>() {
+                UNREADABLE_PASTE
+            } else {
+                oauth_message(&e.to_string())
+            })
         }
     }
 }
@@ -423,14 +430,14 @@ async fn usage_disconnect(
     )
 }
 
+const UNREADABLE_PASTE: &str = "This is not the expected sign-in result. Copy the full address from the browser after sign-in (or the code for Claude) and paste it again.";
+
 /// A plain next step for a failed sign-in. The manager messages are fixed
 /// strings; unknown ones get a generic step.
 fn oauth_message(e: &str) -> &'static str {
     let has = |p: &str| e.contains(p);
     if has("state mismatch") || has("expired") || has("attempt") {
         "This code is from an old or different sign-in attempt. Start sign-in again and paste the new result."
-    } else if has("callback") || has("Duplicate") || has("Missing OAuth") {
-        "This is not the expected sign-in result. Copy the full address from the browser after sign-in (or the code for Claude) and paste it again."
     } else if has("consent rejected") {
         "Sign-in was cancelled or refused. Start sign-in again and allow access."
     } else if has("scope") {

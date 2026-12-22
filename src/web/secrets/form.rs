@@ -425,7 +425,8 @@ impl StoreView {
         if self.new {
             "st-new".into()
         } else {
-            format!("st-{}", self.form.name)
+            // Not `st-{name}`: a store may be named `new`.
+            format!("st-edit-{}", self.form.name)
         }
     }
     pub fn refresh_secs(&self) -> i64 {

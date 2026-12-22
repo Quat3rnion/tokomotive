@@ -856,13 +856,14 @@ async fn routes(
         ..Default::default()
     };
     // Routes are small editable configuration records; offset is not used on logs.
-    let records: Vec<String> = tryr!(sqlx::query_scalar("SELECT json_set(config_json,'$.deployments',json('[]')) FROM routes WHERE instr(lower(name),lower(?)) > 0 ORDER BY name LIMIT ? OFFSET ?")
+    // Each form's fields and its `rev` come from this one read of the row.
+    let records: Vec<String> = tryr!(sqlx::query_scalar("SELECT config_json FROM routes WHERE instr(lower(name),lower(?)) > 0 ORDER BY name LIMIT ? OFFSET ?")
         .bind(&q.q).bind(q.limit()+1).bind(q.offset()).fetch_all(&st.db).await);
     let pager = Pager::offset(&uri.to_string(), &q, records.len());
     let records = records
         .into_iter()
         .take(q.limit() as usize)
-        .map(|text| serde_json::from_str::<RouteCfg>(&text))
+        .map(|text| serde_json::from_str::<RouteCfg>(&text).map(|r| (rev(&[&text]), r)))
         .collect::<Result<Vec<_>, _>>();
     let records = tryr!(records);
     let mut routes = Vec::new();
@@ -871,7 +872,7 @@ async fn routes(
     let schedule = tryr!(crate::quota::Schedule::load(&st.db).await);
     let settings = st.settings();
     let now = chrono::Utc::now().timestamp();
-    for (index, r) in records.into_iter().enumerate() {
+    for (index, (revision, r)) in records.into_iter().enumerate() {
         let deployment_q = if query
             .deployments_route
             .as_ref()
@@ -884,15 +885,13 @@ async fn routes(
                 ..Default::default()
             }
         };
-        // Read the digest first: a later change makes the form stale.
-        let config: String = tryr!(
-            sqlx::query_scalar("SELECT config_json FROM routes WHERE name=?")
-                .bind(&r.name)
-                .fetch_one(&st.db)
-                .await
-        );
-        let deployments:Vec<String>=tryr!(sqlx::query_scalar("SELECT j.value FROM routes r,json_each(r.config_json,'$.deployments') j WHERE r.name=? ORDER BY CAST(j.key AS INTEGER) LIMIT 51 OFFSET ?")
-            .bind(&r.name).bind(deployment_q.offset()).fetch_all(&st.db).await);
+        let deployments: Vec<DeploymentCfg> = r
+            .deployments
+            .iter()
+            .skip(usize::try_from(deployment_q.offset()).unwrap_or(usize::MAX))
+            .take(51)
+            .cloned()
+            .collect();
         let mut deployment_pager =
             Pager::offset(&uri.to_string(), &deployment_q, deployments.len());
         deployment_pager.label = format!("Deployments of {}", r.name);
@@ -915,13 +914,7 @@ async fn routes(
                 ],
             )
         });
-        let deployments = tryr!(
-            deployments
-                .into_iter()
-                .take(50)
-                .map(|text| serde_json::from_str::<DeploymentCfg>(&text))
-                .collect::<Result<Vec<_>, _>>()
-        );
+        let deployments: Vec<_> = deployments.into_iter().take(50).collect();
         routes.push(RouteView {
             rules_html: tryr!(tryr!(super::route_rules::Editor::load(&st,&r.name).await).render()),
             capture_bodies: tryr!(sqlx::query_scalar("SELECT capture_bodies FROM routes WHERE name=?").bind(&r.name).fetch_one(&st.db).await),
@@ -987,7 +980,7 @@ async fn routes(
                 .into(),
             deployments,
             fallbacks: r.fallbacks.join(", "),
-            rev: rev(&[&config]),
+            rev: revision,
             rule_ids: tryr!(crate::route_rules::load(&st.db, &r.name).await)
                 .into_iter()
                 .map(|rule| (rule.id, rule.name))
@@ -1534,14 +1527,20 @@ async fn save_route(
     }
     // A paged editor can remove stored duplicates one page at a time, so
     // there it refuses only a duplicate that this save adds.
-    let count = |list: &[DeploymentCfg], d: &DeploymentCfg| {
-        list.iter()
-            .filter(|x| x.provider == d.provider && x.model == d.model)
-            .count()
-    };
+    fn counts(list: &[DeploymentCfg]) -> std::collections::HashMap<(&str, &str), usize> {
+        let mut counts = std::collections::HashMap::new();
+        for d in list {
+            *counts
+                .entry((d.provider.as_str(), d.model.as_str()))
+                .or_default() += 1;
+        }
+        counts
+    }
+    let (proposed, before) = (counts(&route.deployments), counts(&stored));
     if let Some(d) = route.deployments.iter().find(|d| {
-        let n = count(&route.deployments, d);
-        n > 1 && (stored.len() <= 50 || n > count(&stored, d))
+        let key = (d.provider.as_str(), d.model.as_str());
+        let n = proposed[&key];
+        n > 1 && (stored.len() <= 50 || n > before.get(&key).copied().unwrap_or(0))
     }) {
         return field_error(
             "deployment_model",
@@ -2216,16 +2215,15 @@ async fn providers(
             (None, false)
         };
         if let Some(plan) = plan.as_ref().filter(|_| fresh) {
-            tryr!(
-                crate::quota::save_plan(
-                    &st.db,
-                    &name,
-                    if chatgpt { "usage-signin" } else { "signin" },
-                    plan,
-                    plan.observed_at.div_euclid(1000)
-                )
-                .await
-            );
+            let account = if chatgpt { "usage-signin" } else { "signin" };
+            let at = plan.observed_at.div_euclid(1000);
+            let written = crate::quota::save_plan(&st.db, &name, account, plan, at).await;
+            if written.is_err() {
+                // The Proxy needs this observation: do not serve it from the
+                // cache as one that is already saved.
+                st.oauth.forget_usage(&name).await;
+            }
+            tryr!(written);
         }
         let usage = if chatgpt {
             plan.map(|u| {
@@ -2744,7 +2742,7 @@ async fn save_provider(
         keys.clear();
     }
     let mut tx = tryr!(db::begin_write(&st.db, "provider_settings").await);
-    let result = if let Some(name) = old {
+    let result = if let Some(name) = &old {
         sqlx::query("UPDATE providers SET name=?,kind=?,base_url=?,keys_json=?,auth=?,include_usage=?,key_header=?,project_id=?,region=? WHERE name=?")
             .bind(&f.name)
             .bind(tryr!(serde_json::to_string(&f.kind)))
@@ -2808,6 +2806,9 @@ async fn save_provider(
             .await
     );
     tryr!(tx.commit().await);
+    if let Some(name) = old.as_ref().filter(|name| *name != &f.name) {
+        st.oauth.forget_provider(name).await;
+    }
     tryr!(st.reload_settings().await);
     if !added {
         if !f.api_key.trim().is_empty() {
@@ -2849,6 +2850,7 @@ async fn after_add(st: AppState, f: ProviderForm, hx: bool) -> Response {
         st.oauth
             .configure_service_account(&name, account)
             .await
+            .map(|_| ())
             .map_err(|_| "Check the service-account JSON key and its Google Cloud permissions.")
     } else if let Some(flow) = flow.filter(|_| {
         !f.client_id.trim().is_empty()
@@ -2979,6 +2981,7 @@ async fn delete_provider(
             .execute(&st.db)
             .await
     );
+    st.oauth.forget_provider(&name).await;
     tryr!(st.reload_settings().await);
     saved("/admin/providers", &format!("Provider {name} deleted."))
 }

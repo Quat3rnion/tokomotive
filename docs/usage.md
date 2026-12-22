@@ -14,6 +14,8 @@
 6. Keep **Include final request and response bodies** off unless the vendor
    may receive those bodies. Rejected bodies are never sent, even with this
    control on.
+   If you change the type of a saved exporter, enter a key for the new
+   vendor. A blank field does not keep the old key.
 7. Select **Enabled**, then save. Use **Test sample** to send one synthetic,
    body-free event. The result shows the HTTP status, if available, and the
    delivery outcome. A full queue shows `queue_full` without a vendor call.
@@ -42,7 +44,10 @@ Use the Route and Team pickers or select a Virtual Key to attach a hook.
 Select **Global** to apply it to all admitted requests. Select only one
 target per submission. Add more attachments with separate submissions.
 Matching attachments form a union. Hooks run by priority, then name.
-Use the pager to see more hooks.
+Use the pager to see more hooks. A hook can have one attachment per target.
+**Fail closed** applies to `pre_request` and `post_response` only. Event
+delivery is best effort. You can disable a hook when its URL does not
+resolve.
 
 **Test signed sample** sends a signed envelope for the selected stage.
 It shows the HTTP status, latency, outcome and parsed decision. It does
@@ -133,7 +138,8 @@ and [scope mappings](https://docs.goauthentik.io/add-secure-apps/providers/prope
 ## Secret-store Provider Keys
 
 1. As Owner, open **Settings > Secret stores**. Add the store address and
-   its auth settings. See the [configuration reference](configuration.md#secret-stores)
+   its auth settings. **Add a store** refuses a name that another store
+   uses. See the [configuration reference](configuration.md#secret-stores)
    for the typed fields and the `bw serve` compose example. **Type** and the
    auth method show only the fields that apply. Secret fields accept
    `env:NAME`; blank keeps a saved value. For a Google service account,
@@ -171,6 +177,13 @@ Open **Guardrails**. Add a rule set, then attach it to a Route, Team or
 Virtual Key. The Proxy uses the union of these attachments. A block has
 priority over redaction. Redaction has priority over logging. The rules
 also apply in Simple Mode.
+
+Each rule set has an **Enabled** checkbox. A disabled set does not run. It
+does not count toward the limit of 256 rules for one request. The dashboard
+refuses a change that would combine more than 256 rules for one request.
+This includes an attachment, a rule set save and a move of a User to a Team.
+You cannot attach a rule set to the same target twice. To attach to a
+Virtual Key, search for it in the **Virtual Key** field.
 
 ### Edit the rules
 
@@ -220,7 +233,8 @@ Open **Advanced: import or export JSON** in a rule set. It shows the saved
 rules as JSON. Click **Copy JSON** to copy them. To replace the rules, paste
 a JSON array in **Import JSON** and save. The server checks the imported
 rules in the same way. When **Import JSON** has text, the import replaces all
-rules in the form.
+rules in the form. The import refuses a regex pattern with a line break. It
+also refuses a keyword with a line break or with spaces at its start or end.
 
 Scripts can send the JSON array in the `rules` form field of
 `POST /admin/guardrails`, with `name` and `max_text_bytes`. Example rule
@@ -652,8 +666,14 @@ Expand **Before and after** to see the public fields. Before/after fields
 exclude secrets and URLs. An interrupted operation shows an unknown outcome.
 Only an Owner can set retention in **Settings > Audit log**. The default is
 365 days, with an hourly purge in batches of at most 5000 entries. The purge
-task yields between batches. Only Owners and Admins can read the log. Dashboard OIDC sign-in
-is not available.
+task yields between batches. Only Owners and Admins can read the log.
+
+The log records changes to MCP servers and access, body capture and Route
+cache settings. It also records a summary of request rule changes. The
+**Until** filter includes the whole minute that you select.
+
+The username `admin` is reserved for an account with password login. It is
+the recovery login of `TOKOMOTIVE_ADMIN_PASSWORD`.
 
 ## Connect a client
 
@@ -1509,24 +1529,26 @@ Routes in your dashboard, or a `provider/model` name.
 | `/admin/usage`                          | GET      | Paged usage groups with column sorting. `model` filters by name.  |
 | `/admin/search/{kind}`                  | GET      | At most 20 choices for a picker. See "User, Team, Provider and Route fields". |
 | `/admin/search/models`                  | GET      | Model picker results. See "Model fields".                         |
-| `/admin/login`                          | GET, POST | Login page and login form (field `password`).                    |
+| `/admin/login`                          | GET, POST | Login page and login form (field `password`; optional `username` and `next`). |
 | `/admin/logout`                         | POST     | Ends the session.                                                 |
 | `/admin/users`                          | GET, POST | Users page. POST adds a User.                                    |
 | `/admin/users/{id}`                     | POST     | Changes the Team, the Budget and the status of a User.            |
 | `/admin/teams`                          | GET, POST | Teams page. POST adds a Team.                                    |
 | `/admin/teams/{id}`                     | POST     | Changes the Team name, Budget and period.                        |
 | `/admin/keys`                           | GET, POST | Keys page. POST creates a Virtual Key.                           |
-| `/admin/keys/{id}`                      | POST     | Changes Provider Access, limits, Budget, period and expiry.       |
+| `/admin/keys/{id}`                      | POST     | Changes the label, allowed Models, Provider Access, limits, Budget, period and expiry. |
 | `/admin/keys/{id}/limits`               | POST     | Changes the Rate Limits of a Virtual Key.                        |
 | `/admin/keys/{id}/revoke`               | POST     | Revokes a Virtual Key.                                            |
 | `/admin/models`                         | GET, POST | Models page. POST adds a Model.                                  |
-| `/admin/models/{id}`                    | GET, POST | Page of one Model. POST changes the Provider and the aliases.    |
+| `/admin/models/{id}`                    | GET, POST | Page of one Model. POST changes the name, the Provider and the aliases. |
+| `/admin/models/{id}/delete`             | POST     | Deletes a Model. See "Models".                                    |
 | `/admin/models/{id}/cost`               | POST     | Saves a new Cost Card version.                                    |
 | `/admin/models/{id}/price`              | POST     | Saves a new Price Card version.                                   |
 | `/admin/models/{id}/team-price`         | POST     | Sets or removes a Team override.                                  |
 | `/setup` | GET, POST | Sets the first admin password and the mode; refuses later setup requests. |
 | `/admin/providers` | GET, POST | Lists or creates Providers. |
-| `/admin/settings/alerts` | POST | Adds or changes an encrypted webhook and shared thresholds. |
+| `/admin/settings/alerts` | POST | Adds or changes an encrypted webhook. |
+| `/admin/settings/alerts/thresholds` | POST | Saves the thresholds that all webhooks share. |
 | `/admin/settings/alerts/{id}/test` | POST | Queues a test event for an enabled webhook. |
 | `/admin/settings/alerts/{id}/delete` | POST | Deletes a webhook. |
 | `/admin/providers/{name}` | POST | Changes the name, kind and base URL of a Provider. |
@@ -1543,17 +1565,28 @@ Routes in your dashboard, or a `provider/model` name.
 | `/admin/routes` | GET, POST | Lists or creates Routes. |
 | `/admin/routes/{name}` | POST | Changes a Route. |
 | `/admin/routes/{name}/delete` | POST | Deletes a Route. |
+| `/admin/route-try` | POST | Tests a model name. It changes nothing. Viewers can use it. |
 | `/admin/settings` | GET, POST | Edits server and router settings, the mode and the metrics token. |
 | `/admin/settings/password` | POST | Changes the password and ends all sessions. |
 | `/admin/settings/mode` | POST | Sets the mode. The field `mode` is `full` or `simple`. |
 | `/admin/settings/markup` | POST | Saves the default Markup from the Models page. |
 | `/admin/ledger`                         | GET      | Ledger page. See "Ledger" for the query parameters. |
 | `/admin/ledger/live`                    | GET      | Live Ledger rows as Server-Sent Events. Requires a dashboard session and the same origin. |
-| `/admin/reprice`                        | POST     | Prices the Unpriced Entries.                                      |
+| `/admin/ledger.csv`                     | GET      | CSV export of the filtered Ledger. See "Ledger".                  |
+| `/admin/reprice`                        | POST     | Prices all Unpriced Entries.                                      |
 | `/admin/assets/htmx.min.js`             | GET      | The script file of the dashboard.                                 |
 
 All `/admin` paths need a valid session, except the login paths, the logout
 path and the script file.
+
+A POST without a body is an empty form. A save redirects to the changed item,
+often with a `#fragment` in the address. A refused form returns HTTP 400.
+
+Some forms for existing items send an optional guard field: `expect` (the
+current name of a hook, rule set or MCP server), `rev` (Route and request
+rules forms) or `rendered_mode` (User, Team and Virtual Key forms). A script
+can omit it. If a script sends an old value, the Proxy refuses the form and
+asks you to reload the page.
 
 ## Dashboard
 
@@ -1563,6 +1596,8 @@ of at least 8 characters. Then log in. See "Dashboard password" in
 
 A login stays valid for `server.session_days` days (default 7) and survives a
 restart. Select **Log out** to end the session. All dashboard times are UTC.
+After you sign in, the dashboard opens the page that you asked for. The header
+has a **My account** link.
 
 ### Theme
 
@@ -1581,7 +1616,8 @@ server limits it to 1 through 200. The page shows **Showing N**, not a total
 that needs a separate count query.
 
 Users, Teams, Keys, Models, Routes and Providers have **Name search**. Search
-matches part of a name. On Keys, it matches the label or the User name.
+matches part of a name. On Keys, it matches the label, the User name or the
+key prefix.
 The `q` parameter keeps the search text. For example:
 `/admin/users?q=maria&limit=25`.
 
@@ -1593,8 +1629,8 @@ small configuration lists; an edit can change their name order.
 
 ### User, Team, Provider and Route fields
 
-Each field that names a User, Team, Provider, Route or models.dev entry is a
-searchable list. You do not type the name:
+Each field that names a User, Team, Provider, Route, Virtual Key or
+models.dev entry is a searchable list. You do not type the name:
 
 1. Click the field, or move the focus to it. The list opens and shows the
    first 20 choices in name order. A note shows how many more choices a
@@ -1627,6 +1663,7 @@ list. Tab leaves the field.
 | Model: **Provider**, Team override **Team** | one  |
 | Model: **models.dev Provider override** and **models.dev Model override** | one |
 | Routes: Deployment **Provider**          | one     |
+| Guardrails and Hooks: **Virtual Key**    | one     |
 
 The models.dev Model list shows only the models of the models.dev Provider
 override. If that field is empty, the list shows all models, and a choice
@@ -1648,6 +1685,7 @@ The search endpoints need an Operator login. They return at most 20 results:
 - `/admin/search/teams?q=`
 - `/admin/search/providers?q=`
 - `/admin/search/routes?q=`
+- `/admin/search/keys?q=` (active Virtual Keys)
 - `/admin/search/models-dev-providers?q=`
 - `/admin/search/models-dev-models?q=&provider=`
 
@@ -1740,8 +1778,8 @@ Revoked keys stay collapsed by default and have a separate pager. A link to
 another revoked-key page opens that section. Their
 cursors are `revoked_after` and `revoked_before`. Team member counts link to
 the paged Users list with `team=ID`. Team override counts link to the paged
-Models list with the same filter. The Keys filter accepts `user=NAME` or a
-valid User ID.
+Models list with the same filter. The Keys filter accepts `user=NAME` or
+`user_id=ID`. The Users page links to the keys of a User with `user_id`.
 
 On a Model page, Card history shows 20 rows, newest first. Team overrides
 show 20 rows with `overrides_after` and `overrides_before` cursors. These
@@ -1857,14 +1895,18 @@ options, or as JSON for `Accept: application/json`.
 **Routes**:
 
 1. To add a Route, enter a name, select a strategy and enter Fallbacks,
-   comma-separated. Each Fallback must be the name of another Route or of a
-   Model. The Proxy refuses an unknown name and shows the error next to the
-   form.
+   comma-separated. Each Fallback must be the exact name of another Route, a
+   Model or an alias. The Proxy refuses an unknown name and shows the error
+   next to the form.
 2. Select **Add a Deployment** for each Deployment. Each row has a Provider, an
    upstream model and a weight. The weight shows only for the Weighted
    strategy. Select **Up** or **Down** to change the order, and **Remove** to
    remove a row.
 3. Select **Add route** or **Save**. Select **Delete route** to remove it.
+
+A Route must keep at least one Deployment. The same Provider and model cannot
+be two Deployments of one Route. If another tab saved the Route or its request
+rules first, the Proxy refuses your form. Reload the page.
 
 **Settings** shows the Proxy base URL for clients and the mode. It has the
 server and router values, the metrics token and the password. To change the
@@ -1896,7 +1938,7 @@ header shows a **Simple Mode** tag that links to **Settings**.
   required. Prometheus token and latency metrics stay active.
 - The Ledger still stores all usage and request details. If a card exists, it
   also stores the amounts. Otherwise the entry stays unpriced. Full Mode can
-  price these entries with **Price unpriced entries** after you add cards.
+  price these entries with **Price all Unpriced Entries** after you add cards.
 - Saved cards and limits stay in the database. Simple Mode does not add to the
   Rate Limit window. When you select **Full**, the saved checks apply again;
   Budget checks include the amounts recorded in Simple Mode.
@@ -1988,6 +2030,11 @@ Set **RPM** and **TPM** when you create a key, or edit them in its row and selec
 unlimited use. Zero blocks requests. The window is the last 60 seconds. TPM
 counts all Token Classes after a request finishes.
 
+You can change the label and the allowed Models of a key later. A key that is
+restricted to Providers keeps a deleted Provider, marked **unavailable**. To
+remove the restriction, select **Allow all API-key Providers (remove this
+restriction)**.
+
 ### Rate Limits
 
 The Proxy checks Rate Limits after authentication and the allowed-Models check,
@@ -2011,9 +2058,9 @@ To create a Virtual Key:
 2. Enter a label (optional).
 3. Enter the allowed Models as a comma list, for example
    `gpt-4o, claude-sonnet-5-5`. Leave the field empty to allow all Models.
-4. Select **Create key**.
-5. Copy the key from the page. The Proxy stores only a hash of the key. You
-   cannot see the key again.
+4. Select **Add key**.
+5. Copy the key from the new page. The Proxy stores only a hash of the key. You
+   cannot see the key again. Then select **Done, I copied the key**.
 
 A Virtual Key has the form `sk-toko-` followed by 48 hexadecimal characters.
 
@@ -2066,12 +2113,17 @@ Rules for the Cost Card when you add a Model:
 Select a Model name to open its page. The breadcrumb **Models** goes back to
 the list. The page has these parts:
 
-- **Model**: change the Provider and the aliases.
+- **Model**: change the name, the Provider and the aliases.
 - **Cost Card**: change the rates and Context Tiers. Select **Save Cost Card**.
 - **Price Card**: select a mode and select **Save Price Card**. The text above
   the form shows what Users pay now.
 - **Team Price overrides**: set or remove a Price Card for one Team.
 - **Card history**: all Card Versions of this Model.
+
+To delete a Model, select **Delete Model** and confirm. The Proxy refuses if a
+Route, a Ledger Entry, a Team override or a Batch job that is not accounted
+uses the Model. A Model name or alias cannot contain a comma. The highest rate
+is $1,000,000 per million tokens. The highest Markup is 1,000,000%.
 
 Each save of a card makes a new Card Version. The old Card Versions stay. Old
 Ledger Entries keep the amounts that they had.
@@ -2145,8 +2197,9 @@ The **Ledger** page shows the newest Ledger Entries, 100 on each page. Select
 
 Simple Mode has only **All** and **Errors**.
 
-Select **Live** to add new Ledger Entries at the top of the page. Live is off
-by default. The browser remembers this choice on this device. The server
+Select **Live** to add new Ledger Entries at the top of the page. Live works on
+the first page only. If the connection closes and cannot restart, the page says
+that Live stopped. Then select **Retry**. Live is off by default. The browser remembers this choice on this device. The server
 applies the current Ledger filters to each new entry. Page cursors do not
 limit live entries. Select **Pause** to stop updates. Select **Resume** to
 receive the entries added during the pause. The page keeps at most 200
@@ -2188,6 +2241,11 @@ save the address:
 | `after`    | Show the previous page of entries with larger IDs.       |
 | `limit`    | Rows per page. Default 100. Maximum 200.                 |
 
+The links **Today**, **7 days** and **30 days** set the date range.
+**Export CSV** downloads the Ledger with the current filters
+(`GET /admin/ledger.csv`). The file has at most 10,000 rows, newest first. In
+Simple Mode, it has no money columns.
+
 The columns are the time, the User, the Model and Provider, the status, the
 flags, the input and output tokens, the Price, the Cost and the latency.
 Select **Details** in a row to see the entry number, the endpoint, the tokens
@@ -2195,7 +2253,8 @@ for each Token Class, the time to first token, the Provider Key and the
 attempts.
 
 - **Provider Key** shows the last 4 characters of the key, or its `env:NAME`
-  reference.
+  reference. An old entry shows the Provider Key that its attempt recorded, or
+  `Key N`.
 - The flags are **stream**, **unpriced**, **estimated** and **client aborted**.
 
 An Estimated Entry has token counts that are partly estimated. The Proxy makes an
@@ -2208,7 +2267,8 @@ To price Unpriced Entries:
    alias also works.
 2. Open **Ledger** and select **Unpriced**. The page lists the Models that
    have no Cost Card.
-3. Select **Price Unpriced Entries**.
+3. Select **Price all Unpriced Entries** and confirm. This action prices all
+   Unpriced Entries in the Ledger. The filters do not apply.
 
 The page shows how many entries the Proxy priced. The Proxy prices only the
 Unpriced Entries whose Model now has a Cost Card. It uses the current cards. It
@@ -2402,8 +2462,9 @@ Proxy process for each database.
 ### Usage alerts
 
 On **Settings**, add a webhook URL and select **Generic JSON**, **Discord** or
-**Slack**. Select **Enabled** to send events. Set the comma-separated Budget
-thresholds, for example `50,80,100` (the default). Thresholds must be from 1 to
+**Slack**. Select **Enabled** to send events. Under **Alert thresholds (all
+webhooks)**, set the comma-separated Budget thresholds, for example `50,80,100`
+(the default). Then select **Save thresholds**. Thresholds must be from 1 to
 100 percent. All webhooks use the same thresholds. Each User, Team and Virtual
 Key sends each threshold once per calendar period, after spend reaches it.
 The database keeps this record across restarts. A large request can cross more
@@ -2981,7 +3042,8 @@ servers or tools in **MCP tool access**. Choose `research/*` for all tools on th
 server, or `research/search_docs` for one tool. **All MCP servers and tools** also
 allows servers added later. Save MCP access separately from the key's LLM limits.
 If the User has a Team, the Team's MCP access must also allow the tool. Set this
-on **Teams**. Renaming a server does not rename existing access rules.
+on **Teams**. When you rename a server, its access grants move to the new name.
+When you delete a server, its access grants are also deleted.
 
 Clients connect to `https://router.example.com/mcp` and send a Virtual Key in
 `Authorization: Bearer` or `x-api-key`. The aggregate endpoint prefixes names,

@@ -752,6 +752,9 @@ async fn save(
         let grows =
             set.rules.len() as i64 > old_rules || (!was_enabled && ed.posted_enabled == Some(true));
         if result.is_ok() && grows && tryr!(over_rule_limit(&mut tx, id).await) {
+            // The error page reads the pool: end the write first.
+            drop(tx);
+            drop(_guard);
             return reject(&st, htmx, ed, Problem::top("", OVER_LIMIT)).await;
         }
         result

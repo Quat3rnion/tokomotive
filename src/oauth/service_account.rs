@@ -32,7 +32,8 @@ impl ServiceAccount {
     }
 }
 impl OAuthManager {
-    pub async fn configure_service_account(&self, name: &str, input: &str) -> Result<()> {
+    /// Returns false when the key was saved but the account health was not.
+    pub async fn configure_service_account(&self, name: &str, input: &str) -> Result<bool> {
         if input.len() > 32_768 {
             bail!("Service-account JSON is too large");
         }
@@ -77,11 +78,11 @@ impl OAuthManager {
             .remove(&(name.into(), Flow::GoogleVertex));
         self.refresh_succeeded(name, Flow::GoogleVertex, &mut saved)
             .await?;
-        self.recover_health(name, Flow::GoogleVertex).await?;
+        let healthy = self.recover_health(name, Flow::GoogleVertex).await;
         if recovered {
             self.refresh_event(name, Flow::GoogleVertex, true).await;
         }
-        Ok(())
+        Ok(healthy)
     }
     pub(super) async fn service_account_token(
         &self,
@@ -124,7 +125,7 @@ impl OAuthManager {
         saved.credential = Some(self.minted(&email, tokens));
         self.refresh_succeeded(name, Flow::GoogleVertex, saved)
             .await?;
-        self.recover_health(name, Flow::GoogleVertex).await?;
+        self.recover_health(name, Flow::GoogleVertex).await;
         Ok(token)
     }
     /// The JWT bearer grant has no client registration.

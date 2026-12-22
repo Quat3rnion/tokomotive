@@ -47,7 +47,8 @@ The terms in this document are defined in [GLOSSARY.md](GLOSSARY.md).
   prompts. Virtual Key scope is the default. Exact matches take priority.
 - Applies [Guardrails](docs/usage.md#guardrails) to prompts and responses.
   Attach rule sets to Routes, Teams or Virtual Keys. Block, redact or log
-  regex, keyword, PII and secret matches. Rules also apply in Simple Mode.
+  regex, keyword, PII and secret matches. You can disable a rule set without
+  deleting it. Rules also apply in Simple Mode.
 
 ### Compatibility
 
@@ -106,6 +107,7 @@ The terms in this document are defined in [GLOSSARY.md](GLOSSARY.md).
 - Shows ordered attempt timelines and request-log filters in the Ledger.
 - Streams new Ledger Entries with the current filters. Live is off by default.
   Pause and Resume keep the page bounded to 200 entries.
+- Exports the filtered Ledger as CSV, up to 10,000 rows.
 - Exports request and attempt spans with GenAI attributes through OTLP/HTTP
   JSON. Export is off by default and uses a bounded background queue.
 - Sends native Datadog LLM spans and optional metrics, or Maxim trace batches,
