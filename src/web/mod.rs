@@ -381,6 +381,17 @@ where
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
+        // A script can post an action without a body and without a
+        // Content-Type. That is a form with no fields.
+        let bodyless = req.method() == axum::http::Method::POST
+            && !req.headers().contains_key(header::CONTENT_TYPE)
+            && req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .is_none_or(|v| v.as_bytes() == b"0");
+        if bodyless && let Ok(v) = serde_urlencoded::from_str::<T>("") {
+            return Ok(Form(v));
+        }
         if req.method() == axum::http::Method::GET || !form_body {
             return match axum::Form::<T>::from_request(req, st).await {
                 Ok(axum::Form(v)) => Ok(Form(v)),

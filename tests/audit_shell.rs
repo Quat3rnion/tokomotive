@@ -707,3 +707,30 @@ async fn browser_scripts() {
     .unwrap();
     assert!(status.success());
 }
+
+// A script that posts an action without a body (no Content-Type) still works
+// when every field of the form is optional.
+#[tokio::test]
+async fn a_post_without_a_body_is_an_empty_form() {
+    let a = app().await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO guardrail_sets(name,rules) VALUES('bodyless','[]') RETURNING id",
+    )
+    .fetch_one(&a.st.db)
+    .await
+    .unwrap();
+    let r =
+        a.c.post(format!("{}/admin/guardrails/{id}/delete", a.url))
+            .header("cookie", &a.cookie)
+            .header("origin", &a.url)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 303, "{}", r.text().await.unwrap());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM guardrail_sets WHERE id=?")
+        .bind(id)
+        .fetch_one(&a.st.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
