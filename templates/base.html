@@ -21,12 +21,18 @@ SHARED DASHBOARD MECHANISMS. Page templates use these; do not add new ones.
      body), so an error does not replace the page and the input stays. Add
      `data-plain` to a form to opt out (login, logout). Without JS, the server
      renders error.html with a link back to the Referer.
-   - Each htmx form gets `hx-disabled-elt="find button"`. Add
-     `data-busy="Testing..."` to a button to change its text during the request.
+   - Each htmx form gets an `hx-disabled-elt` for all its submit buttons
+     (`type="button"` buttons stay enabled). Add `data-busy="Testing..."` to
+     a button to change its text during the request. After a fragment swap the
+     JS focuses the button again.
+   - Input in the marked field removes its error.
 2. Success feedback: return `saved(path, "Provider openai saved.")` from a
    handler. It sets a one-time flash cookie and redirects (303, or HX-Redirect
    for htmx). base.html shows the message in `.flash` (role="status") and
-   focuses it. A `#fragment` in the path keeps the place on the page.
+   focuses it. A `#fragment` in the path keeps the place on the page: the JS
+   moves the message to the element with that id (a table row gets a
+   `.flash-row` before it) and scrolls both below the header. The next form
+   request removes the message.
 3. Destructive actions: add `data-confirm="Delete Provider openai? ..."` to the
    form or to the submit button. Name the object in the message.
 4. Copy: `<button type="button" data-copy="text">Copy</button>` copies the text
@@ -49,6 +55,8 @@ SHARED DASHBOARD MECHANISMS. Page templates use these; do not add new ones.
    aria-controls) shows or hides the element ID; `data-collapse` hides an
    element when the page loads (without JS it stays open). See the edit rows
    in keys.html: one summary row, one edit row with one form and one Save.
+   Closing an editor (`.edit-row` or an id that starts with `edit-`), with
+   the button or Escape, resets its forms.
 9. CSS (Halogen style). Tokens are in the first rules of the stylesheet:
    colours only there (tests/ux_global.rs fails on a hex colour elsewhere).
    - Colours: --bg, --surface (cards), --raised (fields, chips), --line,
@@ -104,6 +112,11 @@ COPY SHEET (GLOSSARY.md)
       models-dev-models}?q=&provider= (pickers.rs): at most 20 rows, names
       that start with q first, X-Total-Count, context (Team and keys,
       members, API format and sign-in, strategy). HTML options, or JSON.
+    - A choice that the form submits by id (Virtual Keys, kind keys) uses
+      `picker::entity_id(...)`: without JS always a select. The JS keeps the
+      id (`data-value`) in a hidden field with the name, and shows the
+      `data-label` in the visible input, which has no name. Only a listed
+      label is valid; cleared text submits an empty value.
     - Several values: chips, see provider_access in control_options.html
       (checkboxes for at most 30 Providers).
 13. Model picker: every model field uses `picker::model(...)` from
@@ -145,6 +158,11 @@ COPY SHEET (GLOSSARY.md)
     `.seg-opts` is the shared segmented control: buttons with aria-pressed,
     or `label.seg-opt` around a radio (Guardrails Kind). `.tabs` looks the
     same for links.
+15. Unsaved changes: a POST form that replaces the page (no `hx-target`, or
+    "body") asks before it is sent while another such form has edits. GET,
+    `data-plain` and fragment forms never count as edited. A script that
+    changes a form without an input or change event must send a `change`
+    event, or add its button to `EDITS` in the JS below.
 #}<!doctype html>
 <html lang="en">
 <head>
@@ -235,6 +253,8 @@ header nav a[aria-current=page], header nav a.on { color:var(--accent); backgrou
 .bar-end { display:flex; align-items:center; gap:var(--sp-3); margin-left:auto; }
 header form { margin:0; }
 header .mode { text-decoration:none; }
+.bar-end .account { display:inline-flex; align-items:center; min-height:28px; color:var(--muted); font-size:var(--fs-sm); text-decoration:none; white-space:nowrap; }
+.bar-end .account:hover { color:var(--text); }
 /* 14. Segmented control (`.seg-opts`): theme switch, Guardrails Kind. The
    current option is accent with accent-ink, as Halogen's range control. */
 .seg-opts { display:inline-flex; max-width:100%; gap:2px; padding:2px; border:1px solid var(--line); border-radius:var(--r-ctl); background:var(--surface); }
@@ -359,6 +379,10 @@ fieldset.deployments > .muted { margin:var(--sp-1) 0 var(--sp-2); font-size:var(
 .form-error:empty { display:none; }
 .form-error p { margin:0; }
 .flash, .notice { border:1px solid var(--line-soft); border-left:3px solid var(--up); padding:var(--sp-2) var(--sp-3); background:var(--up-bg); margin-bottom:var(--sp-4); border-radius:var(--r-ctl); }
+/* 2. A message moved to the edited item (#fragment). */
+.item > .flash { align-self:stretch; margin-bottom:0; }
+tr.flash-row > td { white-space:normal; }
+tr.flash-row .flash { position:sticky; left:var(--sp-2); max-width:calc(100vw - 80px); margin:0; }
 .secret { font-family:var(--mono); font-size:var(--fs-md); padding:var(--sp-2) var(--sp-3); background:var(--raised); border:1px dashed var(--degraded); border-radius:var(--r-ctl); user-select:all; word-break:break-all; }
 code.url { font-family:var(--mono); font-size:var(--fs-sm); padding:2px var(--sp-2); background:var(--raised); border:1px solid var(--line); border-radius:var(--r-ctl); word-break:break-all; }
 pre.code { margin:0 0 var(--sp-3); padding:var(--sp-3); background:var(--raised); border:1px solid var(--line-soft); border-radius:var(--r-ctl); overflow-x:auto; font:var(--fs-sm)/1.5 var(--mono); }
@@ -739,6 +763,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       <button type="button" data-theme-set="dark" aria-pressed="false" aria-label="Dark theme" title="Dark theme"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M13 9.6A5.5 5.5 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></button>
       <button type="button" data-theme-set="light" aria-pressed="false" aria-label="Light theme" title="Light theme"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
     </div>
+    {% if base.logged_in %}<a class="account" href="/admin/account">My account</a>{% endif %}
     {% if base.logged_in %}<form method="post" action="/admin/logout" data-plain><button class="ghost">Log out</button></form>{% endif %}
   </div>
 </header>
@@ -776,7 +801,8 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   };
   // 7. Wide or tall tables: a named, focusable scroll region.
   const scrollRegions = root => {
-    root.querySelectorAll('.scroll').forEach(s => {
+    const own = root.matches && root.matches('.scroll') ? [root] : [];
+    [...own, ...root.querySelectorAll('.scroll')].forEach(s => {
       const wide = s.scrollWidth > s.clientWidth + 1;
       if (s.hasAttribute('tabindex') || !(wide || s.scrollHeight > s.clientHeight + 1)) { return; }
       s.tabIndex = 0;
@@ -803,6 +829,13 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     else if (link.left < box.left) { nav.scrollLeft -= box.left - link.left; }
   };
   htmx.onLoad(showCurrent);
+  // V4-22: "All MCP servers and tools" makes the tool picker irrelevant.
+  const syncMcp = root => root.querySelectorAll('input[name=mcp_all]').forEach(c => {
+    const picker = c.closest('fieldset')?.querySelector('.fields');
+    if (picker) { picker.hidden = c.checked; }
+  });
+  document.addEventListener('change', e => { if (e.target.name === 'mcp_all') { syncMcp(e.target.closest('fieldset')); } });
+  let formCount = 0;
   const enhance = root => {
     const forms = root.matches && root.matches('form') ? [root] : root.querySelectorAll('form');
     forms.forEach(f => {
@@ -814,13 +847,18 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
         f.setAttribute('hx-swap', 'innerHTML show:window:top');
         changed = true;
       }
-      if (!f.hasAttribute('hx-disabled-elt')) { f.setAttribute('hx-disabled-elt', 'find button'); }
+      // htmx `find` takes one element only: select all submit buttons.
+      if (!f.hasAttribute('hx-disabled-elt')) {
+        f.dataset.busyForm = ++formCount;
+        f.setAttribute('hx-disabled-elt', `[data-busy-form="${formCount}"] button:not([type=button])`);
+      }
       slotFor(f);
       if (changed) { htmx.process(f); }
     });
     // 10. Row editors start closed.
     root.querySelectorAll('[data-collapse]').forEach(el => { el.hidden = true; });
     scrollRegions(root);
+    syncMcp(root);
   };
   htmx.onLoad(enhance);
 
@@ -860,13 +898,19 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   };
   document.addEventListener('input', e => {
     const f = e.target;
-    if (f.hasAttribute && f.hasAttribute('data-invalid')) {
-      clearInvalid(f, f.form && f.form.querySelector('.form-error'));
-    }
+    if (!f.hasAttribute || !f.hasAttribute('data-invalid')) { return; }
+    if (!f.form) { clearInvalid(f, null); return; }
+    unmark(f.form);
+    slotFor(f.form).textContent = '';
   });
   document.addEventListener('htmx:beforeRequest', e => {
     const host = hostOf(e.detail.elt);
-    if (host.tagName === 'FORM') { unmark(host); slotFor(host).textContent = ''; }
+    if (host.tagName === 'FORM') {
+      // An old success message must not stay next to a new result.
+      document.querySelectorAll('.flash-row, .flash').forEach(x => x.remove());
+      unmark(host);
+      slotFor(host).textContent = '';
+    }
     host.querySelectorAll('button[data-busy]').forEach(b => {
       b.dataset.idle = b.textContent;
       b.textContent = b.dataset.busy;
@@ -876,6 +920,9 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     hostOf(e.detail.elt).querySelectorAll('button[data-busy]').forEach(b => {
       if (b.dataset.idle) { b.textContent = b.dataset.idle; }
     });
+    // The disabled button lost focus: give it back.
+    const by = e.detail.requestConfig?.triggeringEvent?.submitter || e.detail.elt.closest('button');
+    if (by && by.isConnected && !by.disabled && document.activeElement === document.body) { by.focus({ preventScroll: true }); }
   });
   // Keep sideways table scroll and open <details> when a region refreshes.
   let kept = null;
@@ -915,23 +962,47 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       markField(t);
       t.focus();
     } else if (t === document.body) {
-      const f = document.querySelector('.flash, [data-focus]') || document.getElementById('main');
-      if (f) { f.focus(); }
+      // After the htmx `show:` scroll of this swap.
+      setTimeout(() => {
+        if (showFlash()) { return; }
+        const f = document.querySelector('[data-focus]') || document.getElementById('main');
+        if (f) { f.focus(); }
+      }, 0);
     }
     const done = e.detail.requestConfig && e.detail.requestConfig.elt;
     if (done && done.dataset && done.dataset.announce && e.detail.xhr.status < 300) { say(done.dataset.announce); }
   });
 
+  // 15. Edits that a save of another form would discard.
+  const EDITS = '[data-preset], [data-add-rule], [data-rule-act], [data-rule-move], [data-move], [data-add], [data-remove], [data-remove-mapping], [data-copy-cost], #oidc-add-mapping';
+  const dirty = new WeakSet();
+  const isPost = f => (f.getAttribute('method') || '').toLowerCase() === 'post';
+  const replacesPage = f => ['body', null].includes(f.getAttribute('hx-target'));
+  const touch = el => {
+    const f = el.closest && el.closest('form');
+    if (f && isPost(f) && !f.hasAttribute('data-plain') && replacesPage(f)) { dirty.add(f); }
+  };
+  ['input', 'change'].forEach(type => document.addEventListener(type, e => {
+    // A search box without a name (strict pickers) is not an edit.
+    if (!e.target.matches('input:not([name]), select:not([name]), textarea:not([name])')) { touch(e.target); }
+  }));
+  document.addEventListener('click', e => { const b = e.target.closest(EDITS); if (b) { touch(b); } }, true);
+
   // 3. Confirmation for destructive actions (htmx and plain forms).
   document.addEventListener('submit', e => {
-    const src = (e.submitter && e.submitter.closest('[data-confirm]')) || e.target.closest('[data-confirm]');
-    if (src && !window.confirm(src.dataset.confirm)) {
+    const form = e.target;
+    const src = (e.submitter && e.submitter.closest('[data-confirm]')) || form.closest('[data-confirm]');
+    const discards = isPost(form) && replacesPage(form) && [...document.forms].some(f => f !== form && dirty.has(f));
+    if ((discards && !window.confirm('Other changes on this page are not saved. Save this form and discard them?'))
+      || (src && !window.confirm(src.dataset.confirm))) {
       e.preventDefault();
       e.stopImmediatePropagation();
     }
   }, true);
 
   // 10. Show or hide a row editor; move focus into it or back to its button.
+  // A closed editor drops its edits.
+  const EDITOR = '.edit-row, [id^="edit-"]';
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-toggle]');
     if (!b) { return; }
@@ -944,9 +1015,26 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     if (!t.hidden) {
       const f = t.querySelector('input:not([type=hidden]), select, textarea, button');
       if (f) { f.focus(); }
-    } else if (openers[0]) {
-      openers[0].focus();
+    } else {
+      if (t.matches(EDITOR)) { t.querySelectorAll('form').forEach(f => f.reset()); }
+      if (openers[0]) { openers[0].focus(); }
     }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.defaultPrevented) { return; }
+    const t = e.target.closest && e.target.closest(EDITOR);
+    if (t && !t.hidden) { document.querySelector(`[data-toggle="${t.id}"][aria-expanded]`)?.click(); }
+  });
+  document.addEventListener('reset', e => {
+    const form = e.target;
+    dirty.delete(form);
+    unmark(form);
+    slotFor(form).textContent = '';
+    // The controls have their old values only after the event.
+    setTimeout(() => {
+      form.querySelectorAll('.cb').forEach(cb => cb.toko && cb.toko.reset());
+      syncMcp(form);
+    }, 0);
   });
 
   // 4. Copy buttons.
@@ -993,9 +1081,54 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     applyTheme();
   });
 
-  // 2. Move focus to a new flash message, but keep a #fragment position.
-  const flash = document.querySelector('.flash');
-  if (flash) { flash.focus({ preventScroll: !!location.hash }); }
+  // 2. Focus a new flash message. With a #fragment, move it to that element
+  // and scroll, so that the message and the element are below the header.
+  const headerHeight = () => {
+    const h = document.querySelector('header');
+    return h && getComputedStyle(h).position === 'sticky' ? h.offsetHeight : 0;
+  };
+  toko.headerHeight = headerHeight;
+  const target = () => location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+  function showFlash() {
+    const flash = document.querySelector('.flash');
+    if (!flash) { return false; }
+    const t = target();
+    if (!t) { flash.focus({ preventScroll: !!location.hash }); return true; }
+    for (let d = t.closest('details'); d; d = d.parentElement.closest('details')) { d.open = true; }
+    // Some cards show the message themselves (MCP test result).
+    let message = [...t.querySelectorAll('.notice[role=status]')].find(n => n.textContent.trim() === flash.textContent.trim());
+    if (message) {
+      flash.remove();
+      message.tabIndex = -1;
+    } else {
+      message = flash;
+      if (t.tagName === 'TR') {
+        const row = document.createElement('tr');
+        row.className = 'flash-row';
+        const cell = row.insertCell();
+        cell.colSpan = [...t.cells].reduce((n, c) => n + c.colSpan, 0);
+        cell.append(flash);
+        t.before(row);
+      } else if (/^H[1-6]$/.test(t.tagName)) {
+        t.before(flash);
+      } else {
+        t.prepend(flash);
+      }
+    }
+    message.focus({ preventScroll: true });
+    window.scrollTo(0, window.scrollY + (t.contains(message) ? t : message).getBoundingClientRect().top - headerHeight() - 8);
+    return true;
+  }
+  if (document.querySelector('.flash') && location.hash) {
+    // After the load: the reload restores the old scroll position before.
+    history.scrollRestoration = 'manual';
+    window.addEventListener('load', () => setTimeout(() => {
+      showFlash();
+      history.scrollRestoration = 'auto';
+    }, 0), { once: true });
+  } else {
+    showFlash();
+  }
 })();
 </script>
 <script>
@@ -1039,16 +1172,26 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   const split = text => text.split(',').map(x => x.trim()).filter(Boolean);
 
   // 12. Without JS a small list is a select. Make it the same text input.
-  const fromSelect = sel => {
+  // With ids, the input shows the option's text and `hidden` has its value.
+  const fromSelect = (sel, ids) => {
     const input = document.createElement('input');
-    ['id', 'name', 'aria-describedby'].forEach(a => { if (sel.hasAttribute(a)) { input.setAttribute(a, sel.getAttribute(a)); } });
+    ['id', ...(ids ? ['aria-label'] : ['name']), 'aria-describedby'].forEach(a => { if (sel.hasAttribute(a)) { input.setAttribute(a, sel.getAttribute(a)); } });
     input.required = sel.required;
-    input.value = sel.value;
+    const text = ids && sel.value ? sel.selectedOptions[0].textContent : sel.value;
+    // A form reset goes back to the rendered choice.
+    input.defaultValue = text;
     const empty = [...sel.options].find(o => o.value === '');
     if (empty) { input.placeholder = empty.textContent; }
     input.autocomplete = 'off';
     input.setAttribute('autocapitalize', 'off');
     input.spellcheck = false;
+    if (ids) {
+      const hidden = document.createElement('input');
+      hidden.type = 'hidden';
+      hidden.name = sel.name;
+      hidden.value = sel.value;
+      sel.after(hidden);
+    }
     sel.replaceWith(input);
     return input;
   };
@@ -1056,7 +1199,8 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   const setup = cb => {
     if (cb.dataset.ready) { return; }
     const sel = cb.querySelector(':scope > select');
-    const input = sel ? fromSelect(sel) : cb.querySelector(':scope > input');
+    const ids = cb.hasAttribute('data-id-value');
+    const input = sel ? fromSelect(sel, ids) : cb.querySelector(':scope > input');
     if (!input) { return; }
     cb.dataset.ready = 'true';
     const multi = cb.dataset.picker === 'multi';
@@ -1091,12 +1235,24 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     input.setAttribute('aria-describedby', [input.getAttribute('aria-describedby'), helpFor(multi, strict, entity)].filter(Boolean).join(' '));
     // Single entity: the last chosen (or loaded) name. Other text is not valid.
     let committed = input.value.trim();
+    // data-id-value: the form field, and the value of the committed text.
+    const hidden = ids ? cb.querySelector(':scope > input[type=hidden]') : null;
+    const renderedId = hidden ? hidden.value : '';
+    let committedId = renderedId;
+    const textOf = o => (hidden && o.dataset.label) || o.dataset.value;
     const wrong = `Choose a ${name} from the list.`;
     const check = () => {
       const v = input.value.trim();
+      if (hidden) {
+        const id = v && v === committed ? committedId : '';
+        if (hidden.value !== id) { hidden.value = id; changed(); }
+      }
       input.setCustomValidity(entity && v && (multi || v !== committed) ? (multi ? `${wrong} Or clear the text.` : wrong) : '');
     };
 
+    const rendered = split(input.value);
+    // A chip change has no input event of its own (unsaved changes, item 15).
+    const changed = () => cb.dispatchEvent(new Event('change', { bubbles: true }));
     // Multi: one chip (hidden field + buttons) per value.
     let chips = null;
     const values = () => chips ? [...chips.querySelectorAll('input[type=hidden]')].map(x => x.value) : [];
@@ -1144,7 +1300,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       chips.setAttribute('aria-label', ordered ? `${name}, in order` : `${name}, selected`);
       cb.insertBefore(chips, input);
       split(input.value).forEach(addChip);
-      input.value = '';
+      input.defaultValue = input.value = '';
       // Strict lists: only the chips are sent, never the search text.
       if (strict) { input.removeAttribute('name'); }
       chips.addEventListener('click', e => {
@@ -1156,6 +1312,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
           const next = chip.nextElementSibling || chip.previousElementSibling;
           chip.remove();
           renumber();
+          changed();
           const f = next && next.querySelector('.chip-x');
           quiet = true;
           (f || input).focus();
@@ -1168,6 +1325,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
         if (!other) { toko.say(up ? `${v} is already first.` : `${v} is already last.`); return; }
         if (up) { other.before(chip); } else { other.after(chip); }
         renumber();
+        changed();
         b.focus();
         toko.say(`Moved ${v} ${up ? 'up' : 'down'}. Position ${[...chips.children].indexOf(chip) + 1} of ${chips.children.length}.`);
       });
@@ -1198,9 +1356,29 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     };
     const place = () => {
       pop.style.left = '0px';
+      pop.style.top = pop.style.bottom = '';
       const r = pop.getBoundingClientRect();
       const room = document.documentElement.clientWidth - 8;
       if (r.right > room) { pop.style.left = `${-Math.min(r.right - room, Math.max(0, r.left - 8))}px`; }
+      // Open upward when only the space above the field holds the popup. A
+      // scroll box (wide tables) clips it as the viewport does.
+      let top = toko.headerHeight();
+      let bottom = document.documentElement.clientHeight;
+      for (let a = cb.parentElement; a && a !== document.body; a = a.parentElement) {
+        if (getComputedStyle(a).overflowY === 'visible') { continue; }
+        const clip = a.getBoundingClientRect();
+        top = Math.max(top, clip.top);
+        bottom = Math.min(bottom, clip.bottom);
+      }
+      const field = cb.getBoundingClientRect();
+      const height = pop.offsetHeight + 4;
+      if (bottom - field.bottom >= height) { return; }
+      if (field.top - top >= height) {
+        pop.style.top = 'auto';
+        pop.style.bottom = 'calc(100% + 4px)';
+      } else {
+        pop.scrollIntoView({ block: 'nearest' });
+      }
     };
     const open = () => {
       pop.hidden = false;
@@ -1265,13 +1443,13 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       if (!rows.length && !text) { close(); return; }
       open();
       // Browsing an entity list: the current choice is active.
-      const at = current ? items.findIndex(o => o.dataset.value === current) : -1;
+      const at = current ? items.findIndex(o => textOf(o) === current) : -1;
       setActive(at >= 0 && want >= 0 ? at : want > 0 || (strict && q && want === 0 && items.length) ? 0 : want < 0 ? items.length - 1 : -1);
       want = 0;
       // A typed name that is in the list is a choice.
       if (entity && !multi && q) {
-        const same = opts.find(o => o.dataset.value === q);
-        if (same && input.value.trim() === q) { committed = q; check(); }
+        const same = opts.find(o => textOf(o) === q);
+        if (same && input.value.trim() === q) { committed = q; committedId = same.dataset.value; check(); }
       }
       if (text) { toko.say(text); }
     };
@@ -1324,25 +1502,26 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       const parts = split(input.value);
       input.value = '';
       const added = parts.filter(addChip);
-      if (added.length) { toko.say(`Added ${added.join(', ')}.`); }
+      if (added.length) { changed(); toko.say(`Added ${added.join(', ')}.`); }
       close();
     };
-    const setValue = v => {
+    const setValue = (v, id) => {
       input.value = v;
       committed = v;
+      committedId = id;
       check();
       input.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const choose = o => {
       const v = o.dataset.value;
       if (multi) {
-        if (addChip(v)) { toko.say(`Added ${v}.`); }
+        if (addChip(v)) { changed(); toko.say(`Added ${v}.`); }
         input.value = '';
         check();
         close();
       } else {
         close();
-        setValue(o.dataset.label || v);
+        setValue(o.dataset.label || v, v);
         toko.say(`${o.dataset.label || v} selected.`);
       }
       // A model chosen without its provider fills the empty provider field.
@@ -1362,7 +1541,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       if (multi && !strict && input.value.includes(',')) {
         const parts = input.value.split(',');
         const rest = parts.pop();
-        parts.map(x => x.trim()).filter(Boolean).forEach(addChip);
+        if (parts.map(x => x.trim()).filter(Boolean).filter(addChip).length) { changed(); }
         input.value = rest.trimStart();
       }
       invalidate();
@@ -1408,9 +1587,9 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       if (entity && !multi && v && v !== committed) {
         // Names can differ only in case: an exact name wins, else only a
         // single match is safe.
-        const alike = items.filter(o => o.dataset.value.toLowerCase() === v.toLowerCase());
-        const same = alike.find(o => o.dataset.value === v) || (alike.length === 1 && alike[0]);
-        if (same) { setValue(same.dataset.value); }
+        const alike = items.filter(o => textOf(o).toLowerCase() === v.toLowerCase());
+        const same = alike.find(o => textOf(o) === v) || (alike.length === 1 && alike[0]);
+        if (same) { setValue(textOf(same), same.dataset.value); }
       }
       close();
     });
@@ -1421,7 +1600,18 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       const o = e.target.closest('li[role=option]');
       if (o) { choose(o); }
     });
-    cb.toko = { rescope: () => { invalidate(); if (!pop.hidden) { load(); } }, set: v => { if (!multi) { setValue(v); } } };
+    const reset = () => {
+      close();
+      if (multi) {
+        chips.replaceChildren();
+        rendered.forEach(addChip);
+      } else {
+        committed = input.value.trim();
+        committedId = renderedId;
+      }
+      check();
+    };
+    cb.toko = { rescope: () => { invalidate(); if (!pop.hidden) { load(); } }, set: v => { if (!multi) { setValue(v); } }, reset };
   };
 
   const scan = root => {
