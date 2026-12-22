@@ -192,7 +192,7 @@ impl PendingEntry {
         {
             return Ok((id, None));
         }
-        let id = db::insert_entry_in(tx, &self.entry).await?;
+        let id = db::insert_entry_as(tx, &self.entry, &self.write_key).await?;
         sqlx::query("UPDATE ledger SET write_key=? WHERE id=?")
             .bind(&self.write_key)
             .bind(id)

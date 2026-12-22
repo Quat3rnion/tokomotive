@@ -733,4 +733,30 @@ async fn a_post_without_a_body_is_an_empty_form() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+
+    // A chunked body without a Content-Type is not an empty form.
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO guardrail_sets(name,rules) VALUES('chunked','[]') RETURNING id",
+    )
+    .fetch_one(&a.st.db)
+    .await
+    .unwrap();
+    let chunks = [Ok::<_, std::io::Error>("expect=other")];
+    let r =
+        a.c.post(format!("{}/admin/guardrails/{id}/delete", a.url))
+            .header("cookie", &a.cookie)
+            .header("origin", &a.url)
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chunks,
+            )))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 415);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM guardrail_sets WHERE id=?")
+        .bind(id)
+        .fetch_one(&a.st.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
 }

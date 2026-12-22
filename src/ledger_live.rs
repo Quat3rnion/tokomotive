@@ -16,6 +16,9 @@ pub(crate) struct AttemptFilter {
 pub(crate) struct LedgerEvent {
     pub row: LedgerRow,
     pub(crate) attempts: Vec<AttemptFilter>,
+    /// The name of the catalog Model, which can differ from both reported
+    /// names. The Model filter matches it, as the database filter does.
+    pub(crate) catalog_model: Option<String>,
     /// A published entry again, with the data that was written after it.
     pub(crate) update: bool,
 }
@@ -31,7 +34,9 @@ impl LedgerEvent {
         q.user_id.is_none_or(|v| v == r.user_id)
             && q.provider.as_ref().is_none_or(|v| v == &r.provider)
             && q.model.as_ref().is_none_or(|v| {
-                Some(v) == r.model.as_ref() || Some(v) == r.requested_model.as_ref()
+                Some(v) == r.model.as_ref()
+                    || Some(v) == r.requested_model.as_ref()
+                    || Some(v) == self.catalog_model.as_ref()
             })
             && q.rule.as_ref().is_none_or(|v| {
                 Some(v) == r.route_rule.as_ref() || Some(v) == r.route_rule_name.as_ref()
@@ -151,6 +156,9 @@ impl Drop for Client {
     }
 }
 
+const CATALOG_MODEL: &str =
+    "SELECT m.name FROM ledger l JOIN models m ON m.id = l.model_id WHERE l.id = ?";
+
 pub(crate) async fn prepare(
     tx: &mut sqlx::SqliteConnection,
     id: i64,
@@ -158,10 +166,15 @@ pub(crate) async fn prepare(
 ) -> anyhow::Result<LedgerEvent> {
     let row = sqlx::query_as(&format!("{} AND l.id=?", crate::db::LEDGER_SELECT))
         .bind(id)
-        .fetch_one(tx)
+        .fetch_one(&mut *tx)
+        .await?;
+    let catalog_model = sqlx::query_scalar(CATALOG_MODEL)
+        .bind(id)
+        .fetch_optional(tx)
         .await?;
     Ok(LedgerEvent {
         row,
+        catalog_model,
         attempts,
         update: false,
     })
@@ -177,8 +190,13 @@ pub(crate) async fn republish(
     if let Some(row) = crate::db::ledger_entry(db, id).await?
         && (row.captured || !row.hook_summary.is_empty() || !row.guardrail_rules.is_empty())
     {
+        let catalog_model = sqlx::query_scalar(CATALOG_MODEL)
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
         db.ledger_live.publish(LedgerEvent {
             row,
+            catalog_model,
             attempts,
             update: true,
         });

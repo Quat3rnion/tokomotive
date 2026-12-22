@@ -382,15 +382,18 @@ where
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
         // A script can post an action without a body and without a
-        // Content-Type. That is a form with no fields.
-        let bodyless = req.method() == axum::http::Method::POST
+        // Content-Type. That is a form with no fields. A chunked request has
+        // no Content-Length, so only the body itself shows that it is empty.
+        if req.method() == axum::http::Method::POST
             && !req.headers().contains_key(header::CONTENT_TYPE)
-            && req
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .is_none_or(|v| v.as_bytes() == b"0");
-        if bodyless && let Ok(v) = serde_urlencoded::from_str::<T>("") {
-            return Ok(Form(v));
+        {
+            let body = axum::body::Bytes::from_request(req, st)
+                .await
+                .map_err(|e| incomplete(e.status()))?;
+            return match serde_urlencoded::from_str::<T>("") {
+                Ok(v) if body.is_empty() => Ok(Form(v)),
+                _ => Err(incomplete(StatusCode::UNSUPPORTED_MEDIA_TYPE)),
+            };
         }
         if req.method() == axum::http::Method::GET || !form_body {
             return match axum::Form::<T>::from_request(req, st).await {
@@ -1359,6 +1362,12 @@ async fn usage(
             .map(|g| {
                 let mut row = GroupView::new(g);
                 row.href = ledger_href(group_name, &g.key, &from);
+                // A Model row replaces the Model filter; the others keep it.
+                if group_name != "model" {
+                    row.href = row
+                        .href
+                        .map(|h| crate::pagination::link(&h, &[("model", model.clone())]));
+                }
                 row
             })
             .collect(),
@@ -1517,6 +1526,11 @@ fn list_context(headers: &HeaderMap, path: &str) -> (String, ListQ) {
         .map(|q| q.0)
         .unwrap_or_default();
     (back, q)
+}
+
+/// `back` without its cursor, for a removal that left the page empty.
+fn first_page(back: &str) -> String {
+    crate::pagination::link(back, &[("after", None), ("before", None)])
 }
 
 async fn chosen_id(
@@ -1949,10 +1963,16 @@ async fn delete_team(
             .await
     );
     match name {
-        Some(name) => saved(
-            &back_to(&headers, "/admin/teams", ""),
-            &format!("Team {name} deleted."),
-        ),
+        Some(name) => {
+            let (mut back, q) = list_context(&headers, "/admin/teams");
+            if tryr!(db::teams_page(&st.db, &q.page).await)
+                .items
+                .is_empty()
+            {
+                back = first_page(&back);
+            }
+            saved(&back, &format!("Team {name} deleted."))
+        }
         None => bad("Team not found. Reload the page."),
     }
 }
@@ -2459,10 +2479,15 @@ async fn revoke_key(
 ) -> Response {
     tryr!(db::revoke_key(&st.db, id).await);
     let name = tryr!(key_name(&st, id).await).unwrap_or_default();
-    saved(
-        &back_to(&headers, "/admin/keys", ""),
-        &format!("Virtual Key {name} revoked."),
-    )
+    let (mut back, q) = list_context(&headers, "/admin/keys");
+    let user = key_filter(&st, &q).await.unwrap_or_default();
+    if tryr!(db::keys_page(&st.db, &q.page, user, false).await)
+        .items
+        .is_empty()
+    {
+        back = first_page(&back);
+    }
+    saved(&back, &format!("Virtual Key {name} revoked."))
 }
 
 // ----------------------------------------------------------------- models
@@ -2911,8 +2936,34 @@ async fn model_detail(
     render(page)
 }
 
+/// The name of the Model that a form was rendered for. SQLite can give a
+/// deleted Model's id to a new Model, so `expect` must match when it is sent.
+/// The caller holds `settings_write`.
+fn listed_model(st: &AppState, id: i64, expect: Option<&str>) -> Result<String, Response> {
+    st.catalog()
+        .models
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.name.clone())
+        .filter(|name| expect.is_none_or(|e| e == name))
+        .ok_or_else(|| bad("This Model changed in another tab. Reload the page and try again."))
+}
+
+#[derive(Deserialize)]
+struct ExpectForm {
+    expect: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CostForm {
+    expect: Option<String>,
+    #[serde(flatten)]
+    rates: RatesForm,
+}
+
 #[derive(Deserialize)]
 struct ModelForm {
+    expect: Option<String>,
     /// Blank keeps the name.
     #[serde(default)]
     name: String,
@@ -2929,6 +2980,10 @@ async fn update_model(
     Form(f): Form<ModelForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    let old = match listed_model(&st, id, f.expect.as_deref()) {
+        Ok(name) => name,
+        Err(r) => return r,
+    };
     if !st
         .router_table()
         .providers
@@ -2940,15 +2995,6 @@ async fn update_model(
             "Unknown Provider. Reload the page and choose a Provider from the list.",
         );
     }
-    let Some(old) = st
-        .catalog()
-        .models
-        .iter()
-        .find(|m| m.id == id)
-        .map(|m| m.name.clone())
-    else {
-        return bad("This Model does not exist any more. Go to Models and reload the page.");
-    };
     let aliases = csv(&f.aliases);
     let name = Some(f.name.trim())
         .filter(|n| !n.is_empty())
@@ -2966,17 +3012,61 @@ async fn update_model(
                 format!("A Model named {name} already exists. Choose another name."),
             );
         }
-        // A Route sends the name to its Provider and prices by it.
-        let still = |sent: &str| {
-            sent == name
-                || aliases.iter().any(|a| a == sent)
-                || sent.starts_with(&format!("{name}-"))
-        };
-        if let Some((route, sent)) = route_using(&st, id, |sent| !still(sent)) {
+        // A key allowlist follows a rename, and a Route wins over a Model:
+        // the new name would give each key access to that Route.
+        if st.router_table().routes.iter().any(|r| r.name == name) {
+            return field_error(
+                "name",
+                format!("A Route named {name} exists. Choose another name."),
+            );
+        }
+        // The longest prefix wins, so ask the catalog as it would be.
+        let mut next = (*st.catalog()).clone();
+        if let Some(m) = next.models.iter_mut().find(|m| m.id == id) {
+            m.name = name.to_owned();
+            m.aliases = aliases.clone();
+        }
+        let lost = |sent: &str| next.resolve(sent).is_none_or(|m| m.id != id);
+        if let Some(u) = route_uses(&st, id).iter().find(|u| lost(&u.sent)) {
+            let RouteUse {
+                route,
+                sent,
+                fallback,
+            } = u;
+            let message = if *fallback {
+                format!(
+                    "Route {route} uses the Fallback {sent}. Change that Fallback first, or keep {sent} as an alias."
+                )
+            } else {
+                format!(
+                    "Route {route} uses the name {sent}. Change that Deployment first, or keep {sent} as an alias."
+                )
+            };
+            return field_error("name", message);
+        }
+        // The key allowlists name a Model too. A Route name is that Route,
+        // and the rename rewrites the old name itself.
+        let keys: Vec<(String, String)> = tryr!(
+            sqlx::query_as(
+                "SELECT COALESCE(NULLIF(k.label, ''), k.prefix), a.value \
+                 FROM virtual_keys k, json_each(k.allowed_models) a \
+                 WHERE k.revoked_at IS NULL AND json_valid(k.allowed_models) ORDER BY k.id"
+            )
+            .fetch_all(&st.db)
+            .await
+        );
+        let table = st.router_table();
+        let cat = st.catalog();
+        if let Some((key, allowed)) = keys.iter().find(|(_, a)| {
+            *a != old
+                && !table.routes.iter().any(|r| r.name == *a)
+                && cat.resolve(a).is_some_and(|m| m.id == id)
+                && lost(a)
+        }) {
             return field_error(
                 "name",
                 format!(
-                    "Route {route} uses the name {sent}. Change that Deployment first, or keep {sent} as an alias."
+                    "Virtual Key {key} allows the name {allowed}. Change its Models first, or keep {allowed} as an alias."
                 ),
             );
         }
@@ -2991,33 +3081,64 @@ async fn update_model(
     )
 }
 
-/// The first Route Deployment whose model name resolves to this Model and
-/// passes `filter`: the Route name and the model name.
-fn route_using(st: &AppState, id: i64, filter: impl Fn(&str) -> bool) -> Option<(String, String)> {
-    let cat = st.catalog();
-    st.router_table().routes.iter().find_map(|r| {
-        r.deployments
-            .iter()
-            .find(|d| cat.resolve(&d.model).is_some_and(|m| m.id == id) && filter(&d.model))
-            .map(|d| (r.name.clone(), d.model.clone()))
-    })
+/// A model name in a Route that resolves to a Model.
+struct RouteUse {
+    route: String,
+    sent: String,
+    fallback: bool,
 }
 
-async fn delete_model(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+/// The Deployments and Fallbacks that resolve to this Model, as the runtime
+/// resolves them: a Fallback that names a Route is that Route.
+fn route_uses(st: &AppState, id: i64) -> Vec<RouteUse> {
+    let cat = st.catalog();
+    let table = st.router_table();
+    let is_it = |name: &str| cat.resolve(name).is_some_and(|m| m.id == id);
+    let mut uses = Vec::new();
+    for r in &table.routes {
+        let add = |sent: &String, fallback| RouteUse {
+            route: r.name.clone(),
+            sent: sent.clone(),
+            fallback,
+        };
+        uses.extend(
+            r.deployments
+                .iter()
+                .filter(|d| is_it(&d.model))
+                .map(|d| add(&d.model, false)),
+        );
+        uses.extend(
+            r.fallbacks
+                .iter()
+                .filter(|f| !table.routes.iter().any(|r| r.name == **f) && is_it(f))
+                .map(|f| add(f, true)),
+        );
+    }
+    uses
+}
+
+async fn delete_model(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<ExpectForm>,
+) -> Response {
     let _guard = st.settings_write.lock().await;
-    let Some(name) = st
-        .catalog()
-        .models
-        .iter()
-        .find(|m| m.id == id)
-        .map(|m| m.name.clone())
-    else {
-        return bad("This Model does not exist any more. Go to Models and reload the page.");
+    let name = match listed_model(&st, id, f.expect.as_deref()) {
+        Ok(name) => name,
+        Err(r) => return r,
     };
-    if let Some((route, _)) = route_using(&st, id, |_| true) {
-        return bad(format!(
-            "Route {route} uses this Model. Remove that Deployment or delete the Route first."
-        ));
+    if let Some(u) = route_uses(&st, id).first() {
+        let route = &u.route;
+        return bad(if u.fallback {
+            format!(
+                "Route {route} uses this Model as a Fallback. Remove the Fallback or delete the Route first."
+            )
+        } else {
+            format!(
+                "Route {route} uses this Model. Remove that Deployment or delete the Route first."
+            )
+        });
     }
     if let Some(why) = tryr!(db::model_use(&st.db, id).await) {
         return bad(format!("Model {name} {why}"));
@@ -3031,9 +3152,13 @@ async fn set_cost(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
-    Form(f): Form<RatesForm>,
+    Form(f): Form<CostForm>,
 ) -> Response {
-    let rates = match f.card(CardUse::Cost) {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+        return r;
+    }
+    let rates = match f.rates.card(CardUse::Cost) {
         Ok(Some(r)) => r,
         Ok(None) => {
             return bad(
@@ -3055,6 +3180,7 @@ async fn set_cost(
 
 #[derive(Deserialize)]
 struct PriceForm {
+    expect: Option<String>,
     /// "default", "markup" or "rates". For Team overrides, "default" removes it.
     mode: String,
     #[serde(default)]
@@ -3148,6 +3274,10 @@ async fn set_price(
     Path(id): Path<i64>,
     Form(f): Form<PriceForm>,
 ) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+        return r;
+    }
     let spec = match f.spec() {
         Ok(s) => s,
         Err(r) => return r,
@@ -3173,6 +3303,10 @@ async fn set_team_price(
     headers: HeaderMap,
     Form(f): Form<PriceForm>,
 ) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+        return r;
+    }
     let team = match chosen_id(
         &st,
         "team_name",
@@ -3371,16 +3505,37 @@ async fn ledger_query(
             Some(-1)
         }
     };
+    let status = some_text(&q.status).map(str::parse::<i64>);
+    let provider_key = some_text(&q.provider_key).map(str::parse::<i64>);
+    let has_retries = some_text(&q.has_retries).map(str::parse::<bool>);
+    let invalid = if matches!(status, Some(Err(_))) {
+        Some("The Status filter must be a number, for example 429. Change it and try again.")
+    } else if provider_key
+        .as_ref()
+        .is_some_and(|k| !matches!(k, Ok(n) if *n > 0))
+    {
+        Some("The Provider Key filter must be a Key number, 1 or higher. Change it and try again.")
+    } else if matches!(has_retries, Some(Err(_))) {
+        Some("The Retries filter must be true or false. Choose a value from the list.")
+    } else {
+        None
+    };
+    let mut user_id = user_id;
+    if let Some(message) = invalid {
+        error = Some(message.into());
+        // Show no entries: a dropped value would show more than was asked for.
+        user_id = Some(-1);
+    }
     let limit = q.limit.unwrap_or(LEDGER_PAGE).clamp(1, 200);
     let query = db::LedgerQuery {
         rule: some_text(&q.rule).map(str::to_owned),
-        status: some_text(&q.status).and_then(|s| s.parse().ok()),
+        status: status.and_then(Result::ok),
         error_class: some_text(&q.error_class).map(str::to_owned),
-        provider_key: some_text(&q.provider_key)
-            .and_then(|s| s.parse::<i64>().ok())
+        provider_key: provider_key
+            .and_then(Result::ok)
             .filter(|i| *i > 0)
             .map(|i| i - 1),
-        has_retries: some_text(&q.has_retries).map(|s| s == "true"),
+        has_retries: has_retries.and_then(Result::ok),
         filter,
         user_id,
         provider: some_text(&q.provider).map(str::to_owned),

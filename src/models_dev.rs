@@ -525,11 +525,13 @@ async fn sync_cards(conn: &mut SqliteConnection, source: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keep the local rates of the Token Classes that models.dev does not give.
-/// It never gives image or Service unit rates.
+/// Keep the local rates of the Token Classes that models.dev does not give,
+/// for the base rates and for each tier. It never gives image or Service unit
+/// rates.
 fn keep_local(old: &CardRates, new: &mut CardRates, cost: &Value, anthropic: bool) {
-    let given = |key: &str| cost.get(key).is_some();
-    let keep = |to: &mut Rates, from: &Rates| {
+    // A tier takes the rates that it does not give from the upstream base.
+    let keep = |to: &mut Rates, from: &Rates, tier: Option<&Value>| {
+        let given = |key: &str| cost.get(key).is_some() || tier.and_then(|t| t.get(key)).is_some();
         if !given("cache_read") {
             to.cache_read = from.cache_read;
         }
@@ -545,7 +547,7 @@ fn keep_local(old: &CardRates, new: &mut CardRates, cost: &Value, anthropic: boo
         to.image_output = from.image_output;
         to.service_units = from.service_units;
     };
-    keep(&mut new.base, &old.base);
+    keep(&mut new.base, &old.base, None);
     let base = new.base;
     for tier in &mut new.tiers {
         let from = old
@@ -553,7 +555,22 @@ fn keep_local(old: &CardRates, new: &mut CardRates, cost: &Value, anthropic: boo
             .iter()
             .find(|t| t.above_input_tokens == tier.above_input_tokens)
             .map_or(base, |t| t.rates);
-        keep(&mut tier.rates, &from);
+        // The same source as `cost_card`: `tiers` wins over `context_over_200k`.
+        let upstream = cost
+            .get("tiers")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().rev().find(|v| {
+                    v["tier"]["type"] == "context"
+                        && v["tier"]["size"].as_i64() == Some(tier.above_input_tokens)
+                })
+            })
+            .or_else(|| {
+                (tier.above_input_tokens == 200_000)
+                    .then(|| cost.get("context_over_200k"))
+                    .flatten()
+            });
+        keep(&mut tier.rates, &from, upstream);
     }
 }
 

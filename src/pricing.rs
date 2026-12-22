@@ -65,14 +65,20 @@ impl Rates {
     }
 
     fn scaled_amount(&self, u: &Usage, multiplier_bp: u16) -> i64 {
-        let sum: i128 = u.input as i128 * self.input as i128
-            + u.output as i128 * self.output as i128
-            + u.cache_read as i128 * self.cache_read as i128
-            + u.cache_write_5m as i128 * self.cache_write_5m as i128
-            + u.cache_write_1h as i128 * self.cache_write_1h as i128
-            + u.image_input as i128 * self.image_input as i128
-            + u.image_output as i128 * self.image_output as i128
-            + u.service_units as i128 * self.service_units as i128;
+        let sum = [
+            (u.input, self.input),
+            (u.output, self.output),
+            (u.cache_read, self.cache_read),
+            (u.cache_write_5m, self.cache_write_5m),
+            (u.cache_write_1h, self.cache_write_1h),
+            (u.image_input, self.image_input),
+            (u.image_output, self.image_output),
+            (u.service_units, self.service_units),
+        ]
+        .into_iter()
+        .fold(0i128, |sum, (units, rate)| {
+            sum.saturating_add(units as i128 * rate as i128)
+        });
         saturate(div_round(
             sum.saturating_mul(multiplier_bp as i128),
             10_000_000_000,
@@ -155,11 +161,13 @@ impl PriceSpec {
     }
 }
 
+/// `n / d` with `d > 0`, rounded half away from zero. No step can overflow.
 fn div_round(n: i128, d: i128) -> i128 {
-    if n >= 0 {
-        (n + d / 2) / d
+    let (q, r) = (n / d, n % d);
+    if r.abs() >= d - r.abs() {
+        q + n.signum()
     } else {
-        (n - d / 2) / d
+        q
     }
 }
 
@@ -239,6 +247,28 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn a_saturated_amount_rounds_without_overflow() {
+        let rates = Rates {
+            input: i64::MAX,
+            output: MAX_RATE_MICROS,
+            ..Default::default()
+        }
+        .marked_up(39_990_000);
+        let mut u = Usage {
+            output: 8_507_059_173_023_461_587,
+            ..Default::default()
+        };
+        assert_eq!(rates.amount(&u), i64::MAX);
+        let rates = Rates {
+            input: i64::MAX,
+            output: i64::MAX,
+            ..Default::default()
+        };
+        (u.input, u.output) = (i64::MAX, i64::MAX);
+        assert_eq!(rates.amount(&u), i64::MAX);
     }
 
     #[test]
