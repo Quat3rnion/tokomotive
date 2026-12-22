@@ -616,6 +616,33 @@ async fn a_bad_query_value_gets_an_error_page() {
     }
 }
 
+// GH-09: without JavaScript the id picker is a select of (id, text) pairs.
+#[test]
+fn id_picker_is_a_select_that_submits_the_id() {
+    use askama::Template;
+
+    #[derive(Template)]
+    #[template(
+        source = r#"{% import "picker.html" as picker %}{% call picker::entity_id("k", "key_id", "9", "keys", keys, "No Virtual Key", false) %}"#,
+        ext = "html"
+    )]
+    struct Attach {
+        keys: Vec<(i64, String)>,
+    }
+
+    let keys = (1..=40).map(|id| (id, format!("key <{id}>"))).collect();
+    let html = Attach { keys }.render().unwrap();
+    assert!(html.contains("data-kind=\"keys\" data-id-value data-endpoint=\"/admin/search/keys\""));
+    assert!(html.contains("<select id=\"k\" name=\"key_id\">"), "{html}");
+    assert!(html.contains("<option value=\"\">No Virtual Key</option>"));
+    assert!(
+        html.contains("<option value=\"9\" selected>key &#60;9&#62;</option>"),
+        "{html}"
+    );
+    assert_eq!(html.matches("<option").count(), 41);
+    assert!(html.contains("<noscript>"));
+}
+
 /// The picker, field-error and refresh scripts in a real browser. Needs node,
 /// playwright-core and Chromium, so it does not run by default.
 #[tokio::test(flavor = "multi_thread")]
@@ -642,6 +669,20 @@ async fn browser_scripts() {
         )
         .await;
     assert_eq!(r.status(), 303);
+    // Cards before it, so that the card of `mock` is far down the page.
+    for name in ["aaa-1", "aaa-2"] {
+        let form = [
+            ("name", name),
+            ("kind", "openai"),
+            ("base_url", "http://127.0.0.1:9"),
+            ("api_key", "sk-test-1234"),
+        ];
+        assert_eq!(a.post("/admin/providers", &form).await.status(), 303);
+    }
+    // Long lists, so that an edited row is far down the page.
+    for n in 0..20 {
+        a.user(&format!("zz-{n:02}"), Some(team)).await;
+    }
     let url = a.url.clone();
     let cookie = a.cookie.clone();
     let status = tokio::task::spawn_blocking(move || {

@@ -32,14 +32,22 @@ pub(super) fn router() -> Router<AppState> {
             post(usage_disconnect),
         )
 }
-async fn refresh(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
+async fn refresh(
+    _: Admin,
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
     let result = st.oauth.refresh_now(&name, flow).await;
     st.oauth.emit_refresh_events(&st).await;
     match result {
-        Ok(()) => saved(&card_path(&name), &format!("Sign-in of {name} refreshed.")),
+        Ok(()) => saved(
+            &card_path(&headers, &name),
+            &format!("Sign-in of {name} refreshed."),
+        ),
         Err(e) if e.is::<crate::oauth::RefreshRetrying>() => {
             form_error("Sign-in refresh is retrying. Wait for the next scheduled retry.")
         }
@@ -72,6 +80,7 @@ fn flow(st: &AppState, name: &str) -> Option<Flow> {
 async fn configure(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Form(options): Form<crate::oauth::ClientOptions>,
 ) -> Response {
@@ -85,7 +94,7 @@ async fn configure(
         );
     }
     saved(
-        &card_path(&name),
+        &card_path(&headers, &name),
         &format!("OAuth client of {name} saved. Sign in to connect."),
     )
 }
@@ -106,6 +115,7 @@ struct ServiceAccountForm {
 async fn service_account(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Form(form): Form<ServiceAccountForm>,
 ) -> Response {
@@ -125,7 +135,7 @@ async fn service_account(
     }
     crate::quota::emit_health_events(&st).await;
     saved(
-        &card_path(&name),
+        &card_path(&headers, &name),
         &format!("Service-account key of {name} saved and connected."),
     )
 }
@@ -272,6 +282,7 @@ struct DeviceQuery {
 }
 async fn device_progress(
     st: AppState,
+    headers: axum::http::HeaderMap,
     name: String,
     flow: Flow,
     path: &'static str,
@@ -288,7 +299,10 @@ async fn device_progress(
     match st.oauth.device_status(&name, flow, &attempt).await {
         Ok(device) if device.state == "connected" => {
             crate::quota::emit_health_events(&st).await;
-            saved(&card_path(&name), &format!("Provider {name} connected."))
+            saved(
+                &card_path(&headers, &name),
+                &format!("Provider {name} connected."),
+            )
         }
         Ok(device) => render(DevicePage {
             name,
@@ -306,27 +320,35 @@ async fn device_progress(
 async fn device_status(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Query(q): Query<DeviceQuery>,
 ) -> Response {
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
-    device_progress(st, name, flow, "oauth", q.attempt).await
+    device_progress(st, headers, name, flow, "oauth", q.attempt).await
 }
 async fn usage_device_status(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Query(q): Query<DeviceQuery>,
 ) -> Response {
-    device_progress(st, name, Flow::Codex, "usage", q.attempt).await
+    device_progress(st, headers, name, Flow::Codex, "usage", q.attempt).await
 }
 #[derive(Deserialize)]
 struct CallbackForm {
     callback: String,
 }
-async fn exchange(st: AppState, name: String, flow: Flow, callback: String) -> Response {
+async fn exchange(
+    st: AppState,
+    headers: axum::http::HeaderMap,
+    name: String,
+    flow: Flow,
+    callback: String,
+) -> Response {
     let _settings = if flow == Flow::OpenRouter {
         Some(st.settings_write.lock().await)
     } else {
@@ -339,7 +361,10 @@ async fn exchange(st: AppState, name: String, flow: Flow, callback: String) -> R
             if flow == Flow::OpenRouter {
                 tryr!(st.reload_settings().await);
             }
-            saved(&card_path(&name), &format!("Provider {name} connected."))
+            saved(
+                &card_path(&headers, &name),
+                &format!("Provider {name} connected."),
+            )
         }
         // Never echo callback input or an issuer body. Log the fixed manager
         // message and show the Operator what to do.
@@ -352,37 +377,48 @@ async fn exchange(st: AppState, name: String, flow: Flow, callback: String) -> R
 async fn finish(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<CallbackForm>,
 ) -> Response {
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
-    exchange(st, name, flow, f.callback).await
+    exchange(st, headers, name, flow, f.callback).await
 }
 async fn usage_finish(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<CallbackForm>,
 ) -> Response {
-    exchange(st, name, Flow::Codex, f.callback).await
+    exchange(st, headers, name, Flow::Codex, f.callback).await
 }
-async fn disconnect(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
+async fn disconnect(
+    _: Admin,
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
     let Some(flow) = flow(&st, &name) else {
         return bad("This Provider does not use OAuth.");
     };
     tryr!(st.oauth.disconnect(&name, flow).await);
-    saved(&card_path(&name), &format!("Provider {name} disconnected."))
+    saved(
+        &card_path(&headers, &name),
+        &format!("Provider {name} disconnected."),
+    )
 }
 async fn usage_disconnect(
     _: Admin,
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
     tryr!(st.oauth.disconnect(&name, Flow::Codex).await);
     saved(
-        &card_path(&name),
+        &card_path(&headers, &name),
         &format!("Usage login for {name} disconnected."),
     )
 }

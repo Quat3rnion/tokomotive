@@ -331,7 +331,7 @@ async fn save(
             .await
     );
     saved(
-        &format!("/admin/routes#r-{name}"),
+        &back_to(&headers, "/admin/routes", &format!("r-{name}")),
         &format!("Route {name} rules saved."),
     )
 }

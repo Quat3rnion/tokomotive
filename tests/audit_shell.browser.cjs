@@ -179,6 +179,329 @@ async function main() {
     assert.ok(await visible());
   }, page => page.setViewportSize({ width: 560, height: 700 }));
 
+  // A synthetic fragment that the shared scripts enhance like swapped content.
+  const load = (page, html) => page.evaluate(html => {
+    const box = document.createElement('div');
+    box.innerHTML = html;
+    document.querySelector('main').prepend(box);
+    htmx.process(box);
+    htmx.trigger(box, 'htmx:load');
+    window.toko.pickers(box);
+  }, html);
+  // Count the POSTs and hold each one, so that the page stays in place.
+  const holdPosts = async (page, sent, pattern = '**/admin/**') => {
+    await page.route(pattern, route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      sent.push(route.request().url());
+    });
+  };
+
+  await check('V2-9 every submit button is disabled during a request', '/admin/users', async page => {
+    const sent = [];
+    await holdPosts(page, sent);
+    await load(page, `<form id="busy" method="post" action="/admin/busy">
+      <button type="button">Remove chip</button><button>Save</button><button name="other">Other</button></form>`);
+    await page.locator('#busy button', { hasText: 'Save' }).dblclick();
+    await page.waitForTimeout(200);
+    assert.deepEqual(await page.locator('#busy button').evaluateAll(all => all.map(b => b.disabled)), [false, true, true]);
+    assert.equal(sent.length, 1);
+  });
+
+  await check('V5-21 focus returns to the button after a fragment swap', '/admin/users', async page => {
+    await page.route('**/admin/stub-test', route => route.fulfill({ contentType: 'text/html', body: '<p>Passed.</p>' }));
+    await load(page, `<form method="post" action="/admin/stub-test" hx-post="/admin/stub-test" hx-target="#stub-out" hx-swap="innerHTML">
+      <button id="stub-run">Test</button></form><div id="stub-out"></div>`);
+    await page.locator('#stub-run').click();
+    await page.locator('#stub-out p').waitFor();
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'stub-run');
+  });
+
+  await check('V5-08 editing the marked field removes its error', '/admin/users', async page => {
+    await load(page, `<form id="err" method="post" action="/admin/x"><div class="field"><input name="title"></div>
+      <button>Save</button><div class="form-error" role="alert" tabindex="-1"></div></form>`);
+    const state = await page.evaluate(() => {
+      const form = document.getElementById('err');
+      const slot = form.querySelector('.form-error');
+      slot.innerHTML = '<p data-field="title">Wrong title.</p>';
+      document.body.dispatchEvent(new CustomEvent('htmx:afterSettle', { bubbles: true, detail: { target: slot, xhr: { status: 400 } } }));
+      const moved = slot !== form.lastElementChild;
+      form.elements.title.dispatchEvent(new Event('input', { bubbles: true }));
+      return [moved, slot.textContent, slot === form.lastElementChild];
+    });
+    assert.deepEqual(state, [true, '', true]);
+  });
+
+  await check('V2-8 a swapped scroll box is a named region', '/admin/users', async page => {
+    await page.evaluate(() => {
+      document.querySelector('main').insertAdjacentHTML('afterbegin',
+        '<div id="swapped" class="scroll" style="width:100px"><table style="width:900px"><caption>Swapped</caption></table></div>');
+      htmx.trigger(document.getElementById('swapped'), 'htmx:load');
+    });
+    assert.equal(await page.locator('#swapped').getAttribute('role'), 'region');
+    assert.equal(await page.locator('#swapped').getAttribute('tabindex'), '0');
+  });
+
+  // The popup of `input` is inside the viewport and inside its scroll box.
+  const popupVisible = input => input.evaluate(input => {
+    const pop = input.closest('.cb').querySelector('.cb-pop').getBoundingClientRect();
+    const box = input.closest('.scroll');
+    const clip = box && getComputedStyle(box).overflowY !== 'visible' ? box.getBoundingClientRect() : null;
+    return {
+      inView: pop.top >= -1 && pop.bottom <= window.innerHeight + 1,
+      unclipped: !clip || (pop.top >= clip.top - 1 && pop.bottom <= clip.bottom + 1),
+    };
+  });
+  const manyOptions = page => page.route('**/admin/mcp/search*', route => route.fulfill({
+    contentType: 'text/html',
+    body: Array.from({ length: 20 }, (_, i) => `<li role="option" data-value="s/t${i}">s/t${i}</li>`).join(''),
+  }));
+
+  await check('V2-13 a popup near the bottom of the viewport opens upward', '/admin/users', async page => {
+    await page.evaluate(() => {
+      document.querySelector('main').insertAdjacentHTML('beforeend',
+        '<div style="height:900px"></div><span class="cb" data-picker="multi" data-strict data-endpoint="/admin/mcp/search"><input id="low" name="low"></span><div style="height:900px"></div>');
+      window.toko.pickers(document.querySelector('main'));
+      const input = document.getElementById('low');
+      window.scrollTo(0, window.scrollY + input.getBoundingClientRect().bottom - window.innerHeight + 10);
+      input.focus({ preventScroll: true });
+      input.click();
+    });
+    const input = page.locator('#low');
+    await page.locator('.cb-pop:not([hidden]) li[role=option]').first().waitFor();
+    assert.deepEqual(await popupVisible(input), { inView: true, unclipped: true });
+    const above = await input.evaluate(i => i.closest('.cb').querySelector('.cb-pop').getBoundingClientRect().bottom <= i.getBoundingClientRect().top);
+    assert.ok(above, 'the popup is above the field');
+  }, manyOptions);
+
+  await check('V4-05 the MCP picker of the last Keys row is not clipped', '/admin/keys', async page => {
+    await page.locator('button[aria-label^="Edit key"]').last().click();
+    const input = page.locator('tr.edit-row:not([hidden]) input[id$="-mcp-allow"]');
+    await input.evaluate(i => i.scrollIntoView({ block: 'end' }));
+    await input.click();
+    await page.locator('.cb-pop:not([hidden]) li[role=option]').first().waitFor();
+    assert.deepEqual(await popupVisible(input), { inView: true, unclipped: true });
+  }, manyOptions);
+
+  await check('V2-14 a save asks before it discards other edits', '/admin/users', async page => {
+    const sent = [];
+    const asked = [];
+    let answer = false;
+    page.on('dialog', dialog => { asked.push(dialog.message()); return answer ? dialog.accept() : dialog.dismiss(); });
+    await holdPosts(page, sent);
+    await load(page, `<form id="get" action="/admin/users"><input name="q"></form>
+      <form id="try" method="post" action="/admin/x" hx-post="/admin/x" hx-target="#try-out"><input name="sample"><button>Test</button></form><div id="try-out"></div>
+      <form id="one" method="post" action="/admin/one"><input name="a"><button>Save one</button></form>
+      <form id="two" method="post" action="/admin/two"><span class="cb" data-picker="multi"><input name="fallbacks" value="m1"></span><button>Save two</button></form>`);
+    const press = async name => {
+      await page.getByRole('button', { name, exact: true }).click();
+      await page.waitForTimeout(200);
+    };
+    // Searches, tests and the form's own edits do not count.
+    await page.locator('#get input').fill('x');
+    await page.locator('#try input').fill('x');
+    await page.locator('#one input').fill('x');
+    await press('Save one');
+    assert.deepEqual([asked.length, sent.length], [0, 1]);
+    // A removed chip is an edit; a test does not replace the page.
+    await page.locator('#two .chip-x').click();
+    await press('Test');
+    assert.deepEqual([asked.length, sent.length], [0, 2]);
+    await load(page, '<form id="three" method="post" action="/admin/three"><button>Save three</button></form>');
+    await press('Save three');
+    assert.deepEqual(asked, ['Other changes on this page are not saved. Save this form and discard them?']);
+    assert.equal(sent.length, 2);
+    answer = true;
+    await press('Save three');
+    assert.deepEqual([asked.length, sent.length], [2, 3]);
+  });
+
+  await check('V4-17 Cancel and Escape drop the edits of a row editor', '/admin/users', async page => {
+    const asked = [];
+    page.on('dialog', dialog => { asked.push(dialog.message()); return dialog.dismiss(); });
+    const open = page.getByRole('button', { name: 'Edit User Alice', exact: true });
+    const row = page.locator('tr.edit-row:not([hidden])');
+    const name = row.locator('input[name=name]');
+    const team = row.locator('input[name=team_name]');
+    for (const close of ['Cancel', 'Escape']) {
+      await open.click();
+      await name.fill('changed');
+      await team.fill('team-00');
+      await name.focus();
+      if (close === 'Cancel') await row.getByRole('button', { name: 'Cancel' }).click();
+      else await name.press('Escape');
+      assert.equal(await row.count(), 0, close);
+      await open.click();
+      assert.equal(await name.inputValue(), 'Alice', close);
+      assert.equal(await team.inputValue(), 'ops', close);
+      assert.ok(await team.evaluate(i => i.checkValidity()), close);
+      await open.click();
+    }
+    // Chips come back as the server rendered them.
+    await load(page, `<button type="button" data-toggle="edit-chips">Chips</button>
+      <div id="edit-chips" hidden><form method="post" action="/admin/x"><span class="cb" data-picker="multi"><input name="fallbacks" value="m1, m2"></span></form></div>`);
+    const chips = page.locator('#edit-chips .chip-text');
+    await page.getByRole('button', { name: 'Chips' }).click();
+    await page.locator('#edit-chips .chip-x').first().click();
+    await page.getByRole('button', { name: 'Chips' }).click();
+    await page.waitForTimeout(50);
+    assert.deepEqual(await chips.allTextContents(), ['m1', 'm2']);
+    assert.equal(await page.locator('#edit-chips input[role=combobox]').inputValue(), '');
+  });
+
+  await check('V4-22 "All MCP servers" hides the tool picker', '/admin/keys', async page => {
+    await page.locator('button[aria-label^="Edit key"]').first().click();
+    const row = page.locator('tr.edit-row:not([hidden])');
+    const all = row.locator('input[name=mcp_all]');
+    const picker = row.locator('input[id$="-mcp-allow"]');
+    assert.ok(await picker.isVisible());
+    await all.check();
+    assert.ok(!(await picker.isVisible()));
+    await row.getByRole('button', { name: 'Cancel' }).click();
+    await page.locator('button[aria-label^="Edit key"]').first().click();
+    assert.ok(await picker.isVisible(), 'visible again after Cancel');
+  });
+
+  await check('GH-09 an id picker shows the label and submits the id', '/admin/users', async page => {
+    await load(page, `<form id="attach" method="post" action="/admin/x"><label for="vk">Virtual Key</label>
+      <span class="cb" data-picker="single" data-strict data-kind="keys" data-id-value data-endpoint="/admin/search/keys">
+      <select id="vk" name="key_id"><option value="">No Virtual Key</option><option value="7" selected>ci (sk-aa) - Alice</option></select></span>
+      <button>Add attachment</button></form>`);
+    const input = page.locator('#vk');
+    const sent = () => page.evaluate(() => new FormData(document.getElementById('attach')).getAll('key_id'));
+    const message = () => input.evaluate(i => i.validationMessage);
+    await page.evaluate(() => document.addEventListener('toko-pick', e => { window.picked = e.detail; }));
+    // The select keeps its choice.
+    assert.deepEqual([await input.inputValue(), await sent()], ['ci (sk-aa) - Alice', ['7']]);
+    await input.fill('');
+    assert.deepEqual(await sent(), ['']);
+    assert.equal(await message(), '');
+    await input.click();
+    await listed(page).filter({ hasText: 'prod (sk-bb) - Bob' }).click();
+    assert.deepEqual([await input.inputValue(), await sent()], ['prod (sk-bb) - Bob', ['9']]);
+    assert.deepEqual(await page.evaluate(() => window.picked), { value: '9', label: 'prod (sk-bb) - Bob' });
+    // Text that is not a listed label submits nothing.
+    await input.fill('9');
+    assert.deepEqual(await sent(), ['']);
+    assert.equal(await message(), 'Choose a Virtual Key from the list.');
+    // A typed label in another case becomes the listed one.
+    await input.fill('DEV (SK-CC) - BOB');
+    await page.waitForTimeout(500);
+    await leave(page);
+    assert.deepEqual([await input.inputValue(), await sent()], ['dev (sk-cc) - Bob', ['11']]);
+    // A reset goes back to the rendered choice.
+    await page.evaluate(() => document.getElementById('attach').reset());
+    await page.waitForTimeout(50);
+    assert.deepEqual([await input.inputValue(), await sent(), await message()], ['ci (sk-aa) - Alice', ['7'], '']);
+  }, page => page.route('**/admin/search/keys*', route => route.fulfill({
+    contentType: 'text/html',
+    body: [[9, 'prod (sk-bb) - Bob'], [11, 'dev (sk-cc) - Bob']]
+      .map(([id, label]) => `<li role="option" data-value="${id}" data-label="${label}">${label}</li>`).join(''),
+  })));
+
+  await check('GH-09 choosing a key is an unsaved change', '/admin/users', async page => {
+    const asked = [];
+    page.on('dialog', dialog => { asked.push(dialog.message()); return dialog.dismiss(); });
+    await load(page, `<form method="post" action="/admin/x"><span class="cb" data-picker="single" data-strict data-kind="keys" data-id-value data-endpoint="/admin/search/keys">
+      <select aria-label="Virtual Key" name="key_id"><option value="">No Virtual Key</option></select></span></form>
+      <form method="post" action="/admin/y"><button>Save other</button></form>`);
+    await page.getByRole('combobox', { name: 'Virtual Key' }).click();
+    await listed(page).first().click();
+    await page.getByRole('button', { name: 'Save other' }).click();
+    assert.equal(asked.length, 1);
+  }, page => page.route('**/admin/search/keys*', route => route.fulfill({
+    contentType: 'text/html', body: '<li role="option" data-value="9" data-label="prod">prod</li>',
+  })));
+
+  await check('V6-15 the header links to My account', '/admin/users', async page => {
+    const link = page.locator('header .bar-end').getByRole('link', { name: 'My account' });
+    for (const width of [1440, 1085, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.ok(await link.isVisible());
+      const layout = await page.evaluate(() => {
+        const end = [...document.querySelector('.bar-end').children].map(x => x.getBoundingClientRect());
+        return {
+          oneLine: Math.max(...end.map(r => r.top)) < Math.min(...end.map(r => r.bottom)),
+          fits: end.every(r => r.right <= document.documentElement.clientWidth),
+          header: document.querySelector('header').offsetHeight,
+        };
+      });
+      assert.ok(layout.oneLine && layout.fits, `${width}: ${JSON.stringify(layout)}`);
+      if (width === 1440) assert.ok(layout.header < 60, `one header line at 1440: ${layout.header}`);
+    }
+    await link.click();
+    await page.getByRole('heading', { name: 'My account' }).waitFor();
+  });
+
+  // Saves through the real forms: each returns to a #fragment far down a page.
+  const saveAndArrive = async (page, button, target) => {
+    await button.scrollIntoViewIfNeeded();
+    await Promise.all([page.waitForEvent('load'), button.click()]);
+    await page.waitForTimeout(500);
+    const at = await page.evaluate(target => {
+      const box = el => el.getBoundingClientRect();
+      const header = document.querySelector('header');
+      const under = getComputedStyle(header).position === 'sticky' ? box(header).bottom : 0;
+      const flash = document.querySelector('.flash');
+      const f = box(flash);
+      const t = box(document.querySelector(target));
+      return {
+        flashVisible: f.top >= under && f.bottom <= window.innerHeight,
+        flashUncovered: flash.contains(document.elementFromPoint(f.left + 12, f.top + f.height / 2)),
+        targetInView: t.top >= under - 1 && t.top < window.innerHeight - 24,
+        flashFocused: document.activeElement === flash,
+        scrolled: window.scrollY,
+      };
+    }, target);
+    const { scrolled, ...seen } = at;
+    assert.deepEqual(seen, { flashVisible: true, flashUncovered: true, targetInView: true, flashFocused: true });
+    assert.ok(scrolled > 200, `the page is at the edited item: ${scrolled}`);
+    await page.keyboard.press('Tab');
+    const next = await page.evaluate(() => {
+      const r = document.activeElement.getBoundingClientRect();
+      return { y: window.scrollY, seen: r.bottom > 0 && r.top < window.innerHeight };
+    });
+    assert.ok(Math.abs(next.y - scrolled) < 300 && next.seen, `Tab stays near: ${scrolled} -> ${next.y}`);
+  };
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    const sized = page => page.setViewportSize(viewport);
+    await check(`V2-1 Settings section save at ${viewport.width}`, '/admin/settings', async page => {
+      await saveAndArrive(page, page.getByRole('button', { name: 'Save retention' }), '#audit');
+    }, sized);
+    await check(`V2-1 Users row save at ${viewport.width}`, '/admin/users', async page => {
+      const id = await page.locator('button[aria-label^="Edit User"]').nth(18).getAttribute('data-toggle');
+      await page.locator(`button[data-toggle="${id}"][aria-expanded]`).click();
+      await saveAndArrive(page, page.locator(`#${id} button[aria-label^="Save User"]`), `#${id.replace('edit-', '')}`);
+    }, sized);
+    await check(`V2-1 Providers card save at ${viewport.width}`, '/admin/providers', async page => {
+      await saveAndArrive(page, page.getByRole('button', { name: 'Save Provider mock', exact: true }), '#p-mock');
+    }, sized);
+  }
+
+  await check('V2-1 a body swap shows the message at the #fragment', '/admin/users', async page => {
+    await page.route('**/admin/stub-save', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<main id="main" tabindex="-1"><div class="flash" role="status" tabindex="-1">Saved.</div><div style="height:2000px"></div><section class="panel" id="far"><h2>Far</h2></section><div style="height:2000px"></div></main>',
+    }));
+    await page.evaluate(() => history.replaceState(null, '', '#far'));
+    await load(page, '<form method="post" action="/admin/stub-save"><button id="stub-save">Save</button></form>');
+    await page.locator('#stub-save').click();
+    await page.locator('#far > .flash').waitFor();
+    await page.waitForTimeout(100);
+    const top = await page.locator('.flash').evaluate(f => f.getBoundingClientRect().top);
+    assert.ok(top >= 0 && top < 200, `flash top: ${top}`);
+  });
+
+  await check('V4-24 a new request removes the old success message', '/admin/users', async page => {
+    await page.locator('#new-name').fill('flash-one');
+    await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Add user' }).click()]);
+    await page.locator('.flash').waitFor();
+    await page.locator('#new-name').fill('flash-one');
+    await page.getByRole('button', { name: 'Add user' }).click();
+    await page.locator('.form-error p').waitFor();
+    assert.equal(await page.locator('.flash').count(), 0);
+  });
+
   await browser.close();
   assert.deepEqual(failures, []);
 }
