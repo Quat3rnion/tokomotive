@@ -351,13 +351,15 @@ async fn dashboard_pages_search_filters_and_clamps() {
     );
     assert_eq!(walk(&a, "/admin/models/1", "card-", 20).await.len(), 142);
     assert_eq!(walk(&a, "/admin/models/1", "override-", 20).await.len(), 61);
-    for (path, prefix) in [
-        ("users", "u"),
-        ("teams", "t"),
-        ("keys", "k"),
-        ("models", "m"),
+    // The key search also matches the random hex key prefix, so its query
+    // has letters that no prefix has.
+    for (path, prefix, q) in [
+        ("users", "u", "042"),
+        ("teams", "t", "042"),
+        ("keys", "k", "y%20042"),
+        ("models", "m", "042"),
     ] {
-        let html = a.page(&format!("/admin/{path}?q=042")).await;
+        let html = a.page(&format!("/admin/{path}?q={q}")).await;
         assert_eq!(ids(&html, prefix).len(), 1, "{path}");
     }
     let filtered = a.page("/admin/users?team=1&limit=1&q=User").await;
