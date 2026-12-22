@@ -338,6 +338,16 @@ Virtual Key attachments are stored in SQLite, not in the seed file.
 | Retained stream text | 8 KiB between windows |
 | SSE frame / pending data | 128 KiB / 256 KiB |
 
+A rule set has at most 64 rules, and one request can combine at most 256
+rules from its Route, Team and Virtual Key. The dashboard refuses an
+attachment or a rule set change that would exceed this limit. A later change
+of a User's Team or a new Virtual Key is not checked. A rule set can have one
+attachment per target.
+
+The JSON import refuses a regex pattern with a line break, and a keyword with
+a line break or with spaces at its start or end, because the rule editor
+cannot keep these values.
+
 The smallest attached text limit applies. Exceeding an inspection, match
 or stream buffer limit blocks the request or terminates the stream.
 Invalid JSON response bodies and invalid SSE data also stop the response.
@@ -354,8 +364,10 @@ possible PII or secret format is detected.
 - `iban`: an uppercase IBAN with optional spaces and a valid modulo-97
   checksum. Country lengths are checked. Lowercase text is not detected.
 - `secret`: OpenAI `sk-`, Anthropic `sk-ant-`, AWS `AKIA`, GitHub `ghp_`,
-  Slack `xoxb-` and `xoxp-`, Google `AIza`, private-key PEM headers and
-  JWT-shaped tokens. Short prefixes and other secret formats can be missed.
+  Slack `xoxb-` and `xoxp-`, Google `AIza`, private-key PEM blocks and
+  JWT-shaped tokens. A PEM block matches from its BEGIN line through the next
+  END line; without an END line, only the BEGIN line matches. Short prefixes
+  and other secret formats can be missed.
 
 Each rule set can have an external moderation URL. Use an operator-controlled
 HTTP or HTTPS URL without URL credentials. The Proxy sends a JSON object:

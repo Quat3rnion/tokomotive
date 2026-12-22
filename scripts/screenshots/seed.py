@@ -105,7 +105,7 @@ hook = post("/admin/hooks", {
     "timeout_ms": "2000", "priority": "10", "enabled": "on",
     "fail_closed": "on", "allow_private": "on",
 })
-hook_id = re.search(r'href="/admin/hooks#hook-(\d+)"', hook.text).group(1)
+hook_id = re.search(r'href="/admin/hooks\?created=(\d+)#hook-\d+"', hook.text).group(1)
 post(f"/admin/hooks/{hook_id}/attach", {"route_name": "smart"})
 del hook
 

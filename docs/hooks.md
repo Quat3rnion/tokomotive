@@ -52,8 +52,10 @@ a stream is captured as SSE text. Each body has a 1 MiB cap. A body over
 the cap is null and `bodies_omitted_over_cap` is true. Hook diagnostics do
 not store bodies.
 
-The signed sample from **Test signed sample** has `data.test: true` and
-sample identities. It does not use a real prompt or call a Provider.
+The signed sample from **Test signed sample** has the same `data` fields as
+a live call, with `data.test: true` and fictitious values. An event sample
+has `request` and `response` only when **Include bodies in events** is
+selected. It does not use a real prompt or call a Provider.
 
 ## Signature
 
@@ -137,7 +139,10 @@ Delivery is best effort, with no retries or durable queue.
 
 Hooks run in increasing priority, then by name. Attachments form a union:
 one hook attached at multiple matching scopes runs once per stage.
-At most 64 hooks can be stored.
+At most 64 hooks can be stored. A hook can have one attachment per target.
+A disabled hook with an unchanged URL saves without a check of that URL, so
+that you can disable a hook when its host no longer resolves. Enabling the
+hook checks the URL again.
 The first hook list comes from the original resolved Route and authenticated
 identity. If a permitted model change resolves to a different Route, its
 hooks join the list. Destination pre-request hooks run once, except hooks

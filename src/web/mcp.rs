@@ -21,6 +21,10 @@ pub(super) fn router() -> Router<AppState> {
 struct ServerView {
     server: Server,
     tools: Vec<ToolView>,
+    /// When the tool list was fetched, or empty.
+    fetched: String,
+    /// The `data-confirm` text of the delete form.
+    confirm: String,
 }
 struct ToolView {
     name: String,
@@ -31,12 +35,48 @@ struct ToolView {
 struct ServersPage {
     base: Base,
     servers: Vec<ServerView>,
+    /// The URL that a client uses for all servers.
+    gateway: String,
+    /// The server of the last connection test, else 0.
+    tested: i64,
 }
-async fn index(_: Admin, State(st): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct IndexQuery {
+    #[serde(default)]
+    tested: String,
+}
+
+/// "2 Virtual Keys and 1 Team", without the part that is zero.
+fn holders(keys: i64, teams: i64) -> String {
+    [(keys, "Virtual Key"), (teams, "Team")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, one)| format!("{n} {one}{}", if n == 1 { "" } else { "s" }))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// "Delete MCP server x? 2 Virtual Keys and 1 Team lose access to its tools. ..."
+fn delete_confirm(name: &str, keys: i64, teams: i64) -> String {
+    let lose = if keys + teams == 0 {
+        String::new()
+    } else {
+        format!(
+            " {} {} access to its tools.",
+            holders(keys, teams),
+            if keys + teams == 1 { "loses" } else { "lose" }
+        )
+    };
+    format!(
+        "Delete MCP server {name}?{lose} Its tool calls stay in the log until retention removes them."
+    )
+}
+
+async fn index(_: Admin, State(st): State<AppState>, Query(q): Query<IndexQuery>) -> Response {
     let mut servers = Vec::new();
     for server in tryr!(data::servers(&st.db).await) {
-        let raw: String = tryr!(
-            sqlx::query_scalar("SELECT tools_json FROM mcp_servers WHERE id=?")
+        let (raw, at): (String, Option<i64>) = tryr!(
+            sqlx::query_as("SELECT tools_json,tools_at FROM mcp_servers WHERE id=?")
                 .bind(server.id)
                 .fetch_one(&st.db)
                 .await
@@ -49,11 +89,31 @@ async fn index(_: Admin, State(st): State<AppState>) -> Response {
                 description: t["description"].as_str().unwrap_or("").into(),
             })
             .collect();
-        servers.push(ServerView { server, tools });
+        let fetched = at
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_default();
+        let (keys, teams) = tryr!(data::grant_counts(&st.db, &server.name).await);
+        let confirm = delete_confirm(&server.name, keys, teams);
+        servers.push(ServerView {
+            server,
+            tools,
+            fetched,
+            confirm,
+        });
     }
+    let base = Base::new(&st);
+    let gateway = format!(
+        "{}/mcp",
+        base.proxy_url
+            .strip_suffix("/v1")
+            .unwrap_or(&base.proxy_url)
+    );
     render(ServersPage {
-        base: Base::new(&st),
+        base,
         servers,
+        gateway,
+        tested: q.tested.parse().unwrap_or(0),
     })
 }
 #[derive(Deserialize)]
@@ -67,7 +127,26 @@ struct ServerForm {
     secret: String,
     allow_private: Option<String>,
     enabled: Option<String>,
+    /// The server name that the form was rendered with.
+    expect: Option<String>,
 }
+/// The answer to a form of a server that was deleted, renamed or replaced.
+const STALE: &str = "This MCP server changed in another tab. Reload the page and try again.";
+
+/// The hidden `expect` field of the delete and test forms.
+#[derive(Deserialize)]
+struct Expect {
+    expect: Option<String>,
+}
+
+async fn listed(st: &AppState, id: i64, expect: Option<&str>) -> Result<Server, Response> {
+    let servers = data::servers(&st.db).await.map_err(internal)?;
+    servers
+        .into_iter()
+        .find(|s| s.id == id && expect.is_none_or(|e| e == s.name))
+        .ok_or_else(|| form_error(STALE))
+}
+
 async fn create(admin: Admin, State(st): State<AppState>, Form(f): Form<ServerForm>) -> Response {
     save(admin, &st, None, f).await
 }
@@ -82,27 +161,47 @@ async fn update(
 async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerForm) -> Response {
     let _lock = st.settings_write.lock().await;
     let name = f.name.trim();
+    // A stale form gets this answer before any validation message.
+    if let Some(id) = id
+        && let Err(r) = listed(st, id, f.expect.as_deref()).await
+    {
+        return r;
+    }
     if !data::valid_server_name(name) {
-        return bad(
+        return field_error(
+            "name",
             "Use 1 to 32 letters, digits, dots, hyphens or underscores. Do not start or end with an underscore, use two underscores together, or use only dots.",
         );
     }
     let url = match upstream::valid_url(f.url.trim()) {
         Ok(u) => u,
-        Err(_) => return bad("Use an HTTP or HTTPS URL without credentials or a fragment."),
+        Err(_) => {
+            return field_error(
+                "url",
+                "Use an HTTP or HTTPS URL without credentials or a fragment.",
+            );
+        }
     };
     if url.scheme() == "http" && f.allow_private.is_none() {
-        return bad("HTTP needs private network access. Use HTTPS for a public server.");
+        return field_error(
+            "url",
+            "HTTP needs private network access. Use HTTPS for a public server.",
+        );
     }
     if url.query().is_some() {
-        return bad(
+        return field_error(
+            "url",
             "Do not put credentials or query parameters in the URL. Use a header for authentication.",
         );
     }
-    if !matches!(f.auth.as_str(), "none" | "bearer" | "header")
-        || (f.auth == "header" && !upstream::valid_header(f.header_name.trim()))
-    {
-        return bad("Choose a supported authentication method and a valid custom header.");
+    if !matches!(f.auth.as_str(), "none" | "bearer" | "header") {
+        return field_error("auth", "Choose a supported authentication method.");
+    }
+    if f.auth == "header" && !upstream::valid_header(f.header_name.trim()) {
+        return field_error(
+            "credential_header",
+            "Enter a valid custom header name, such as X-Access-Token. Authorization and transport headers are not permitted.",
+        );
     }
     let servers = tryr!(data::servers(&st.db).await);
     if id.is_none() && servers.len() >= 64 {
@@ -110,7 +209,7 @@ async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerFo
     }
     let old = id.and_then(|id| servers.iter().find(|s| s.id == id));
     if id.is_some() && old.is_none() {
-        return bad("MCP server not found.");
+        return form_error(STALE);
     }
     if account.role != "owner"
         && f.auth != "none"
@@ -134,18 +233,20 @@ async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerFo
         old.and_then(|s| s.secret.clone())
     } else {
         if f.secret.len() > 8192 || reqwest::header::HeaderValue::from_str(&f.secret).is_err() {
-            return bad("Use a valid header value of at most 8192 bytes.");
+            return field_error("secret", "Use a valid header value of at most 8192 bytes.");
         }
         Some(tryr!(st.secret_key.encrypt(&f.secret)))
     };
     if f.auth != "none" && secret.is_none() {
-        return bad("Enter a credential for this server.");
+        return field_error("secret", "Enter a credential for this server.");
     }
     let query = if id.is_some() {
-        "UPDATE mcp_servers SET name=?,url=?,auth=?,header_name=?,secret=?,allow_private=?,enabled=?,tools_json='[]' WHERE id=?"
+        "UPDATE mcp_servers SET name=?,url=?,auth=?,header_name=?,secret=?,allow_private=?,enabled=?,tools_json='[]',tools_at=NULL WHERE id=?"
     } else {
         "INSERT INTO mcp_servers(name,url,auth,header_name,secret,allow_private,enabled,id) VALUES(?,?,?,?,?,?,?,?)"
     };
+    let renamed = old.map(|s| s.name.as_str()).filter(|old| *old != name);
+    let mut tx = tryr!(crate::db::begin_write(&st.db, "mcp_server_save").await);
     let result = sqlx::query(query)
         .bind(name)
         .bind(url.as_str())
@@ -155,43 +256,86 @@ async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerFo
         .bind(f.allow_private.is_some())
         .bind(f.enabled.is_some())
         .bind(id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await;
-    if let Err(e) = result {
-        let e: anyhow::Error = e.into();
-        if is_unique_violation(&e) {
-            return bad("This MCP server name is in use.");
+    let inserted = match result {
+        Ok(r) => r.last_insert_rowid(),
+        Err(e) => {
+            let e: anyhow::Error = e.into();
+            if is_unique_violation(&e) {
+                return field_error("name", "This MCP server name is in use. Use another name.");
+            }
+            return internal(e);
         }
-        return internal(e);
-    }
-    saved(
-        "/admin/mcp",
-        "MCP server saved. Run a connection test to update the tool list.",
-    )
-}
-async fn delete(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    tryr!(
-        sqlx::query("DELETE FROM mcp_servers WHERE id=?")
-            .bind(id)
-            .execute(&st.db)
-            .await
-    );
-    saved(
-        "/admin/mcp",
-        "MCP server deleted. Its tool calls stay in the log.",
-    )
-}
-async fn test(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let servers = tryr!(data::servers(&st.db).await);
-    let Some(server) = servers.iter().find(|s| s.id == id) else {
-        return bad("MCP server not found.");
     };
-    match Connection::default().tools(&st, server).await {
+    let mut message =
+        format!("MCP server {name} saved. Run a connection test to update the tool list.");
+    if let Some(old) = renamed {
+        let (keys, teams) = tryr!(data::grant_counts(&mut *tx, old).await);
+        tryr!(data::rename_grants(&mut tx, old, name).await);
+        if keys + teams > 0 {
+            message.push_str(&format!(
+                " Access grants of {} now use the new name.",
+                holders(keys, teams)
+            ));
+        }
+    }
+    tryr!(tx.commit().await);
+    saved(
+        &format!("/admin/mcp#mcp-{}", id.unwrap_or(inserted)),
+        &message,
+    )
+}
+async fn delete(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<Expect>,
+) -> Response {
+    let _lock = st.settings_write.lock().await;
+    let mut tx = tryr!(crate::db::begin_write(&st.db, "mcp_server_delete").await);
+    let name: Option<String> = tryr!(
+        sqlx::query_scalar(
+            "DELETE FROM mcp_servers WHERE id=?1 AND (?2 IS NULL OR name=?2) RETURNING name"
+        )
+        .bind(id)
+        .bind(f.expect)
+        .fetch_optional(&mut *tx)
+        .await
+    );
+    let Some(name) = name else {
+        return form_error(STALE);
+    };
+    tryr!(data::remove_grants(&mut tx, &name).await);
+    tryr!(tx.commit().await);
+    saved(
+        "/admin/mcp",
+        &format!(
+            "MCP server {name} and its access grants deleted. Its tool calls stay in the log."
+        ),
+    )
+}
+async fn test(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<Expect>,
+) -> Response {
+    let server = match listed(&st, id, f.expect.as_deref()).await {
+        Ok(server) => server,
+        Err(r) => return r,
+    };
+    match Connection::default().tools(&st, &server).await {
         Ok(tools) => {
             tryr!(data::cache_tools(&st, id, &tools).await);
             saved(
-                "/admin/mcp",
-                &format!("Connection test passed. {} tools found.", tools.len()),
+                &format!("/admin/mcp?tested={id}#mcp-{id}"),
+                &format!(
+                    "Connection test of {} passed. {} tool{} found.",
+                    server.name,
+                    tools.len(),
+                    if tools.len() == 1 { "" } else { "s" }
+                ),
             )
         }
         Err(e) => form_error(format!(
@@ -225,7 +369,7 @@ async fn team_access(
 }
 async fn save_access(st: &AppState, table: &str, id: i64, f: AccessForm) -> Response {
     if f.mcp_allow.len() > 32768 {
-        return bad("Choose fewer MCP tools.");
+        return field_error("mcp_allow", "Choose fewer MCP tools.");
     }
     let choices = tryr!(choices(st).await);
     let patterns: Vec<String> = f
@@ -240,31 +384,37 @@ async fn save_access(st: &AppState, table: &str, id: i64, f: AccessForm) -> Resp
             .iter()
             .any(|s| !choices.iter().any(|c| &c.name == s))
     {
-        return bad(
+        return field_error(
+            "mcp_allow",
             "Choose MCP servers or tools from the list. Run a connection test if a tool is missing.",
         );
     }
-    let count = tryr!(
-        sqlx::query(&format!(
-            "UPDATE {table} SET mcp_all=?,mcp_allow=? WHERE id=?"
+    let (name, page, row) = if table == "teams" {
+        ("name", "/admin/teams", "t")
+    } else {
+        ("COALESCE(NULLIF(label,''),prefix)", "/admin/keys", "k")
+    };
+    let changed: Option<String> = tryr!(
+        sqlx::query_scalar(&format!(
+            "UPDATE {table} SET mcp_all=?,mcp_allow=? WHERE id=? RETURNING {name}"
         ))
         .bind(f.mcp_all.is_some())
         .bind(tryr!(serde_json::to_string(&patterns)))
         .bind(id)
-        .execute(&st.db)
+        .fetch_optional(&st.db)
         .await
-    )
-    .rows_affected();
-    if count == 0 {
-        return bad("Key or Team not found.");
-    }
+    );
+    let Some(changed) = changed else {
+        return bad("Reload the page. This Virtual Key or Team no longer exists.");
+    };
+    let kind = if table == "teams" {
+        "Team"
+    } else {
+        "Virtual Key"
+    };
     saved(
-        if table == "teams" {
-            "/admin/teams"
-        } else {
-            "/admin/keys"
-        },
-        "MCP access saved.",
+        &format!("{page}#{row}{id}"),
+        &format!("MCP access of {kind} {changed} saved."),
     )
 }
 async fn choices(st: &AppState) -> anyhow::Result<Vec<pickers::Choice>> {
@@ -312,6 +462,21 @@ async fn search(
     hits.retain(|h| {
         h.name.to_lowercase().contains(&text) || h.detail.to_lowercase().contains(&text)
     });
+    // Exact names first, then prefixes: a strict picker must offer the name
+    // that was typed, also when many others contain it.
+    if !text.is_empty() {
+        hits.sort_by_cached_key(|h| {
+            let name = h.name.to_lowercase();
+            let tool = name.split_once('/').map_or("", |(_, tool)| tool);
+            if name == text || tool == text {
+                0
+            } else if name.starts_with(&text) || tool.starts_with(&text) {
+                1
+            } else {
+                2
+            }
+        });
+    }
     let count = hits.len();
     hits.truncate(20);
     let html = headers.contains_key("hx-request")
@@ -339,6 +504,8 @@ struct CallView {
     ts_ms: i64,
     key_name: String,
     user_name: String,
+    key_label: Option<String>,
+    user_known: Option<String>,
     server: String,
     tool: String,
     status: String,
@@ -351,6 +518,21 @@ impl CallView {
             .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_default()
     }
+    /// The log filtered by a server or tool name.
+    fn filtered(&self, value: &str) -> String {
+        search_link("/admin/mcp/log", value)
+    }
+    /// The Virtual Keys page finds keys by label and User name.
+    fn key_link(&self) -> Option<String> {
+        let label = self.key_label.as_deref().filter(|l| !l.is_empty())?;
+        Some(search_link("/admin/keys", label))
+    }
+    fn user_link(&self) -> Option<String> {
+        Some(search_link("/admin/users", self.user_known.as_deref()?))
+    }
+}
+fn search_link(page: &str, q: &str) -> String {
+    crate::pagination::link(page, &[("q", Some(q.to_owned()))])
 }
 #[derive(Template)]
 #[template(path = "mcp_log.html")]
@@ -367,15 +549,18 @@ async fn log(
     Query(q): Query<PageQuery>,
 ) -> Response {
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT c.*,COALESCE(NULLIF(k.label,''),k.prefix,CAST(c.key_id AS TEXT)) AS key_name,COALESCE(u.name,CAST(c.user_id AS TEXT)) AS user_name FROM mcp_calls c LEFT JOIN virtual_keys k ON k.id=c.key_id LEFT JOIN users u ON u.id=c.user_id WHERE 1=1",
+        "SELECT c.*,COALESCE(NULLIF(k.label,''),k.prefix,CAST(c.key_id AS TEXT)) AS key_name,COALESCE(u.name,CAST(c.user_id AS TEXT)) AS user_name,k.label AS key_label,u.name AS user_known FROM mcp_calls c LEFT JOIN virtual_keys k ON k.id=c.key_id LEFT JOIN users u ON u.id=c.user_id WHERE 1=1",
     );
     if !q.q.is_empty() {
-        query
-            .push(" AND (instr(c.server,")
-            .push_bind(q.q.clone())
-            .push(")>0 OR instr(c.tool,")
-            .push_bind(q.q.clone())
-            .push(")>0)");
+        let columns = ["c.server", "c.tool", "k.label", "k.prefix", "u.name"];
+        for (i, column) in columns.iter().enumerate() {
+            query
+                .push(if i == 0 { " AND (" } else { " OR " })
+                .push(format!("instr(lower({column}),lower("))
+                .push_bind(q.q.clone())
+                .push("))>0");
+        }
+        query.push(")");
     }
     q.keyset_desc(&mut query, "c.id");
     let rows = tryr!(query.build_query_as::<CallView>().fetch_all(&st.db).await);
@@ -395,8 +580,11 @@ struct RetentionForm {
     max_rows: i64,
 }
 async fn retention(_: Admin, State(st): State<AppState>, Form(f): Form<RetentionForm>) -> Response {
-    if !(1..=3650).contains(&f.days) || !(1..=1_000_000).contains(&f.max_rows) {
-        return bad("Use 1 to 3650 days and 1 to 1000000 rows for the MCP call log.");
+    if !(1..=3650).contains(&f.days) {
+        return field_error("days", "Use 1 to 3650 days for the MCP call log.");
+    }
+    if !(1..=1_000_000).contains(&f.max_rows) {
+        return field_error("max_rows", "Use 1 to 1000000 rows for the MCP call log.");
     }
     let _lock = st.settings_write.lock().await;
     let mut tx = tryr!(crate::db::begin_write(&st.db, "mcp_retention_settings").await);
@@ -405,5 +593,5 @@ async fn retention(_: Admin, State(st): State<AppState>, Form(f): Form<Retention
             .bind(key).bind(value.to_string()).execute(&mut *tx).await);
     }
     tryr!(tx.commit().await);
-    saved("/admin/mcp/log#retention", "MCP call log retention saved.")
+    saved("/admin/mcp/log", "MCP call log retention saved.")
 }

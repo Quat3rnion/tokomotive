@@ -470,7 +470,7 @@ async fn allowed_events_use_the_final_redacted_request_body() {
 }
 
 fn secret_from_page(html: &str) -> (i64, String) {
-    let id = regex::Regex::new(r##"href="/admin/hooks#hook-(\d+)""##)
+    let id = regex::Regex::new(r##"href="/admin/hooks\?created=(\d+)#hook-\d+""##)
         .unwrap()
         .captures(html)
         .expect("one-time page must link back to its hook")[1]
