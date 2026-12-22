@@ -1,13 +1,5 @@
 {
-  "pending_refresh": [
-    {"page":"/admin/settings/oidc", "reason":"An Owner-only HTTPS session-cookie control and hint were added under Advanced; the redirect URI copy button now shares an inline row with the field. Keep the promoted oidc.png capture until the next requested refresh."},
-    {"page":"/admin/settings/secrets", "reason":"Secret stores now use typed per-store fields. Refresh secrets.png at the next parent-requested capture; keep its promoted capture entry and current image."},
-    {"page":"/admin", "reason":"Exact and semantic cache hit rates added. Keep the current image until the next requested capture."},
-    {"page":"/admin/routes", "reason":"Semantic cache controls and the embedding model picker were added, with Adaptive scores, request rules, Canary splits and exact cache controls. Refresh dark and light captures at the next requested capture."},
-    {"page":"/admin/settings", "reason":"Structured native Datadog and Maxim exporter forms were added, with sampling, body permission, batching and sample tests. Adaptive router fields, cache limits, egress controls and account links also need refresh. Keep the current image until the next requested capture."},
-    {"page":"/admin/providers", "reason":"Per-Provider egress proxy controls and connection path results added. Keep the current image until the next requested capture."},
-    {"page":"/admin/ledger", "reason":"Semantic cache hit and embedding flags were added, with Adaptive score, exploration, Route rule filter, matched rule, Canary side and exact cache flag. Refresh at the next requested capture."}
-  ],
+  "pending_refresh": [],
   "surface_globs": ["templates/**", "src/web/**", "assets/**", "src/provider_types.rs", "scripts/screenshots/**"],
   "captures": [
     {"image":"mcp-servers.png", "page":"/admin/mcp", "route":"/admin/mcp", "recipe":"mcp-servers", "caption":"MCP servers", "alt":"MCP servers with masked credentials, a connection test and cached tool descriptions.", "kind":"table"},
