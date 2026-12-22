@@ -618,22 +618,30 @@ fn filter_link(name: &str, value: &str) -> String {
     crate::pagination::link("/admin/audit", &[(name, Some(value.to_owned()))])
 }
 
-/// Rows of a snapshot table, by their identity.
+/// Rows of an unordered snapshot collection, by their identity. None when
+/// the identities are not unique.
 fn keyed(value: &Value) -> Option<std::collections::BTreeMap<String, &Value>> {
-    value
-        .as_array()?
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string())
+    };
+    let rows = value.as_array()?;
+    let map = rows
         .iter()
         .map(|row| {
             let id = ["id", "name", "key", "provider"]
                 .iter()
                 .find_map(|k| row.get(k))?;
-            let id = id
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| id.to_string());
+            let mut id = text(id);
+            // One Provider can hold a login of each flow.
+            if let Some(flow) = row.get("flow") {
+                id = format!("{id} {}", text(flow));
+            }
             Some((id, row))
         })
-        .collect()
+        .collect::<Option<std::collections::BTreeMap<_, _>>>()?;
+    (map.len() == rows.len()).then_some(map)
 }
 fn diff(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
     if before == after {
@@ -655,6 +663,18 @@ fn diff(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
                 b.get(name).unwrap_or(&Value::Null),
                 out,
             );
+        }
+    } else if let (Value::Array(a), Value::Array(b)) = (before, after)
+        // The order of these decides dispatch: compare them by position.
+        && (path.ends_with(" deployments") || path.ends_with(" rules"))
+    {
+        for i in 0..a.len().max(b.len()) {
+            let at = join(&(i + 1).to_string());
+            match (a.get(i), b.get(i)) {
+                (Some(x), Some(y)) => diff(&at, x, y, out),
+                (Some(_), None) => out.push(format!("{at}: removed")),
+                _ => out.push(format!("{at}: added")),
+            }
         }
     } else if let (Some(a), Some(b)) = (keyed(before), keyed(after)) {
         let ids: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();

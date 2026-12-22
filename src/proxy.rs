@@ -659,7 +659,7 @@ impl Ctx {
                 None => {}
                 Some(id) => {
                     self.guardrails.hooks.ledger(id, &entry).await;
-                    if let Err(e) = self.guardrails.ledger(&db, id).await {
+                    if let Err(e) = self.guardrails.write_ledger(&db, id, false).await {
                         tracing::error!(error=%e,"guardrail ledger write failed");
                     }
                     if let Err(e) = self

@@ -1,6 +1,7 @@
 //! Bounded prompt and response rules. No matched text is written to diagnostics.
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use anyhow::{Result, bail, ensure};
 use regex::{Regex, RegexBuilder};
@@ -213,8 +214,8 @@ impl Engine {
                 continue;
             }
             let mut found = false;
-            for m in compiled.regex.find_iter(text) {
-                if !valid(&compiled.detector, m.as_str()) {
+            for m in spans(compiled, text) {
+                if !valid(&compiled.detector, &text[m.clone()]) {
                     continue;
                 }
                 if verdict.matches.len() >= MATCH_LIMIT {
@@ -225,8 +226,8 @@ impl Engine {
                 found = true;
                 names.insert(rule.name.clone());
                 verdict.matches.push(Match {
-                    start: m.start(),
-                    end: m.end(),
+                    start: m.start,
+                    end: m.end,
                     rule: rule.name.clone(),
                     action: rule.action,
                 });
@@ -432,9 +433,35 @@ fn detector_pattern(name: &str) -> Result<String> {
         "email" => r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
         "phone" => r"\+[1-9][0-9]{6,14}\b",
         "credit_card" => r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
-        "secret" => r"(?:sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{30,}|xox[bp]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----(?:(?s:.)*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----)?|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
+        "secret" => r"(?:sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{30,}|xox[bp]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
         _ => bail!("Unknown detector."),
     }.into())
+}
+/// The byte ranges that a rule finds in the text.
+fn spans<'a>(compiled: &'a Compiled, text: &'a str) -> Box<dyn Iterator<Item = Range<usize>> + 'a> {
+    if compiled.detector != "secret" {
+        return Box::new(compiled.regex.find_iter(text).map(|m| m.range()));
+    }
+    // The pattern finds a private key header only. The END lines are found
+    // once: a search from each unfinished header would be quadratic.
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----")
+            .expect("END line pattern")
+    });
+    let ends: Vec<Range<usize>> = END.find_iter(text).map(|m| m.range()).collect();
+    let mut at = 0;
+    // This pattern never matches empty text, so each step advances.
+    Box::new(std::iter::from_fn(move || {
+        let m = compiled.regex.find_at(text, at)?;
+        let mut end = m.end();
+        if m.as_str().starts_with("-----BEGIN ")
+            && let Some(line) = ends.get(ends.partition_point(|line| line.start < end))
+        {
+            end = line.end;
+        }
+        at = end;
+        Some(m.start()..end)
+    }))
 }
 fn valid(detector: &str, value: &str) -> bool {
     match detector {
@@ -672,7 +699,13 @@ impl Session {
         self.data.lock().unwrap().done = true;
         self.notify.notify_waiters();
     }
+    /// For a request that writes no diagnostics.
     pub async fn ledger(&self, db: &crate::db::Db, id: i64) -> Result<()> {
+        self.write_ledger(db, id, true).await
+    }
+    /// `publish` is false when a diagnostics write follows: that write sends
+    /// the Live row once, with all the flags.
+    pub async fn write_ledger(&self, db: &crate::db::Db, id: i64, publish: bool) -> Result<()> {
         self.wait().await;
         let names = self
             .data
@@ -682,6 +715,7 @@ impl Session {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
+        let flagged = !names.is_empty() || self.hooks.status().is_some();
         if !names.is_empty() {
             sqlx::query("INSERT INTO guardrail_events(ledger_id,rule_names) VALUES (?,?)")
                 .bind(id)
@@ -691,7 +725,10 @@ impl Session {
         }
         // A blocked request writes no diagnostics: send its Live row again
         // here, with the guardrail and hook flags.
-        if let Err(e) = crate::ledger_live::republish(db, id, Vec::new()).await {
+        if publish
+            && flagged
+            && let Err(e) = crate::ledger_live::republish(db, id, Vec::new()).await
+        {
             tracing::warn!(error=%e, "live ledger update failed");
         }
         Ok(())
@@ -991,4 +1028,30 @@ async fn inspect_events(
         let _ = tx.send(Ok(Bytes::from(event.encode()))).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_live_row_is_left_to_a_following_diagnostics_write() {
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        let cfg: crate::config::Config =
+            toml::from_str("[[users]]\nname='alice'\nkeys=['sk-alice']").unwrap();
+        crate::db::seed(&db, &cfg).await.unwrap();
+        for publish in [false, true] {
+            let id = sqlx::query_scalar("INSERT INTO ledger(ts_ms,user_id,key_id,provider,endpoint,status,streamed,input,output,cache_read,cache_write_5m,cache_write_1h,cost_micros,price_micros,unpriced,estimated,latency_ms) VALUES(0,1,1,'p','chat',400,0,0,0,0,0,0,0,0,0,0,0) RETURNING id")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            let session = Session::default();
+            session.data.lock().unwrap().names.insert("rule".into());
+            session.hooks.complete();
+            session.complete();
+            let (mut events, _, _) = db.ledger_live.subscribe(None);
+            session.write_ledger(&db, id, publish).await.unwrap();
+            assert_eq!(events.try_recv().is_ok(), publish);
+        }
+    }
 }

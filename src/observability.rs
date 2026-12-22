@@ -354,7 +354,17 @@ impl RequestTrace {
             metrics::counter!("tokomotive_captured_bodies_total").increment(2);
         }
         // The Live row was published before the hook, guardrail and capture
-        // writes. The diagnostics write is the last one.
+        // writes. The diagnostics write is the last one. Without such data the
+        // row is complete and is not read again.
+        let flagged = self.capture.is_some()
+            || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM guardrail_events WHERE ledger_id=?1) OR EXISTS(SELECT 1 FROM hook_calls WHERE ledger_id=?1 AND stage!='event')")
+                .bind(id)
+                .fetch_one(db)
+                .await
+                .unwrap_or(true);
+        if !flagged {
+            return Ok(());
+        }
         let filters = self
             .attempts
             .iter()
