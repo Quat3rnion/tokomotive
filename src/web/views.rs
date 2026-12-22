@@ -1565,6 +1565,13 @@ pub struct LedgerView {
     pub aborted: bool,
     pub latency: String,
     pub ttft: String,
+    /// The hook request id, when a hook ran for the request.
+    pub request_id: Option<String>,
+    /// Links that depend on the current filters: see `LedgerView::link_from`.
+    pub trace_href: String,
+    pub user_href: String,
+    pub model_href: Option<String>,
+    pub provider_href: Option<String>,
 }
 
 /// The values of the Ledger filter bar.
@@ -1584,6 +1591,8 @@ pub struct LedgerFilterView {
     pub to: String,
     /// True when a filter other than the tab is active.
     pub active: bool,
+    /// The custom page size, so that a new filter keeps it.
+    pub limit: Option<i64>,
 }
 
 #[derive(Template)]
@@ -1607,6 +1616,19 @@ pub struct LedgerPage {
     pub error: Option<String>,
     pub page_size: i64,
     pub unpriced_models: Vec<String>,
+    /// Models of Unpriced Entries that have a Cost Card now.
+    pub ready_models: Vec<String>,
+    /// The entry of the open timeline, which the list may not contain.
+    pub detail: Option<LedgerView>,
+    pub close_href: String,
+    /// The first page, when this page is an older or newer one.
+    pub first_page: Option<String>,
+    /// Quick date ranges: label and link.
+    pub ranges: Vec<(&'static str, String)>,
+    pub export_href: String,
+    /// The Ledger without filters and without the tab.
+    pub all_href: String,
+    pub clear_href: String,
 }
 
 fn endpoint_label(e: &str) -> String {
@@ -1677,10 +1699,27 @@ impl LedgerView {
             semantic_cache_embed: r.semantic_cache_embed,
             guardrail_rules: r.guardrail_rules.clone(),
             hook_summary: r.hook_summary.clone(),
+            // The Key Pool changes: show its label only when it ends like
+            // the key that the attempt recorded.
             key: r
                 .provider_key
-                .map(|k| key_label(&r.provider, k).unwrap_or_else(|| format!("Key {}", k + 1)))
+                .map(|k| match &r.key_last4 {
+                    Some(tail) => key_label(&r.provider, k)
+                        .filter(|label| label.ends_with(tail.as_str()))
+                        .unwrap_or_else(|| format!("Key {} (...{tail})", k + 1)),
+                    None => format!("Key {}", k + 1),
+                })
                 .unwrap_or_else(|| "-".into()),
+            request_id: r.request_id.clone(),
+            trace_href: format!("/admin/ledger?entry={}#trace", r.id),
+            user_href: filtered_ledger("user", &r.user),
+            model_href: r
+                .model
+                .as_ref()
+                .or(r.requested_model.as_ref())
+                .map(|m| filtered_ledger("model", m)),
+            provider_href: (!r.provider.is_empty())
+                .then(|| filtered_ledger("provider", &r.provider)),
             cost: Money {
                 text: money_row(r.cost_micros),
                 exact: money_exact(r.cost_micros),
@@ -1702,6 +1741,40 @@ impl LedgerView {
                 .map(|t| format!("{} ms", int(t)))
                 .unwrap_or_else(|| "-".into()),
         }
+    }
+}
+
+impl LedgerView {
+    /// Keep the filters of the Ledger address `uri` in the links of this row.
+    pub fn link_from(&mut self, uri: &str) {
+        let filtered = |key: &str, value: &str| {
+            crate::pagination::link(
+                uri,
+                &[
+                    ("before", None),
+                    ("after", None),
+                    ("entry", None),
+                    ("cursor", None),
+                    (key, Some(value.into())),
+                ],
+            )
+        };
+        self.trace_href = format!(
+            "{}#trace",
+            crate::pagination::link(
+                uri,
+                &[("cursor", None), ("entry", Some(self.id.to_string()))]
+            )
+        );
+        self.user_href = filtered("user", &self.user);
+        self.model_href = self
+            .model_href
+            .is_some()
+            .then(|| filtered("model", &self.model));
+        self.provider_href = self
+            .provider_href
+            .is_some()
+            .then(|| filtered("provider", &self.provider));
     }
 }
 

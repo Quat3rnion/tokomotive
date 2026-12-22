@@ -689,6 +689,11 @@ impl Session {
                 .execute(db)
                 .await?;
         }
+        // A blocked request writes no diagnostics: send its Live row again
+        // here, with the guardrail and hook flags.
+        if let Err(e) = crate::ledger_live::republish(db, id, Vec::new()).await {
+            tracing::warn!(error=%e, "live ledger update failed");
+        }
         Ok(())
     }
     pub async fn wait(&self) -> bool {

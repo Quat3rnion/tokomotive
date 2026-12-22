@@ -19,6 +19,7 @@ impl Fragment {
 pub(super) async fn watch(
     _: Admin,
     State(st): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     Query(q): Query<LedgerQ>,
     headers: HeaderMap,
 ) -> Response {
@@ -41,15 +42,17 @@ pub(super) async fn watch(
             .into_response();
     };
     let (rx, replay, gap) = st.ledger_live.subscribe(cursor);
+    // Row links lead to the Ledger page with the same filters.
+    let page = format!("/admin/ledger?{}", uri.query().unwrap_or_default());
     let stream = futures_util::stream::unfold(
-        (st, base, query, rx, replay, gap, client, session),
-        |(st, mut base, query, mut rx, mut replay, gap, client, session)| async move {
+        (st, base, query, rx, replay, gap, client, session, page),
+        |(st, mut base, query, mut rx, mut replay, gap, client, session, page)| async move {
             if gap {
                 return Some((
                     Ok::<_, Infallible>(
                         Event::default().event("gap").data("Reload the first page."),
                     ),
-                    (st, base, query, rx, replay, false, client, session),
+                    (st, base, query, rx, replay, false, client, session, page),
                 ));
             }
             loop {
@@ -60,7 +63,7 @@ pub(super) async fn watch(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             return Some((
                                 Ok(Event::default().event("lagged").data(n.to_string())),
-                                (st, base, query, rx, replay, false, client, session),
+                                (st, base, query, rx, replay, false, client, session, page),
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
@@ -77,7 +80,8 @@ pub(super) async fn watch(
                 base.simple = st.settings().mode == "simple";
                 // Live rows use the Virtual Key label and Provider Key number.
                 // Do not decrypt credentials, even to show their last characters.
-                let r = LedgerView::build(&n.event.row, &|_, _| None);
+                let mut r = LedgerView::build(&n.event.row, &|_, _| None);
+                r.link_from(&page);
                 let html = match (Fragment {
                     base: base.clone(),
                     r,
@@ -90,9 +94,10 @@ pub(super) async fn watch(
                         return None;
                     }
                 };
+                let kind = if n.event.update { "update" } else { "ledger" };
                 return Some((
-                    Ok(Event::default().event("ledger").id(n.cursor).data(html)),
-                    (st, base, query, rx, replay, false, client, session),
+                    Ok(Event::default().event(kind).id(n.cursor).data(html)),
+                    (st, base, query, rx, replay, false, client, session, page),
                 ));
             }
         },
@@ -129,6 +134,7 @@ mod tests {
         let r = watch(
             Admin(account),
             State(st.clone()),
+            OriginalUri(axum::http::Uri::from_static("/admin/ledger/live")),
             Query(LedgerQ::default()),
             headers,
         )

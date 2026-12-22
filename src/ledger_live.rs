@@ -16,6 +16,8 @@ pub(crate) struct AttemptFilter {
 pub(crate) struct LedgerEvent {
     pub row: LedgerRow,
     pub(crate) attempts: Vec<AttemptFilter>,
+    /// A published entry again, with the data that was written after it.
+    pub(crate) update: bool,
 }
 impl LedgerEvent {
     pub(crate) fn matches(&self, q: &LedgerQuery) -> bool {
@@ -41,8 +43,13 @@ impl LedgerEvent {
             && q.error_class
                 .as_ref()
                 .is_none_or(|v| self.attempts.iter().any(|a| &a.error_class == v))
-            && q.provider_key
-                .is_none_or(|v| self.attempts.iter().any(|a| a.provider_key == Some(v)))
+            && q.provider_key.is_none_or(|v| {
+                if self.attempts.is_empty() {
+                    r.provider_key == Some(v)
+                } else {
+                    self.attempts.iter().any(|a| a.provider_key == Some(v))
+                }
+            })
     }
 }
 
@@ -153,5 +160,28 @@ pub(crate) async fn prepare(
         .bind(id)
         .fetch_one(tx)
         .await?;
-    Ok(LedgerEvent { row, attempts })
+    Ok(LedgerEvent {
+        row,
+        attempts,
+        update: false,
+    })
+}
+
+/// Publish an entry again when hook, guardrail or capture data was written
+/// after the first notification. Clients replace their row.
+pub(crate) async fn republish(
+    db: &crate::db::Db,
+    id: i64,
+    attempts: Vec<AttemptFilter>,
+) -> anyhow::Result<()> {
+    if let Some(row) = crate::db::ledger_entry(db, id).await?
+        && (row.captured || !row.hook_summary.is_empty() || !row.guardrail_rules.is_empty())
+    {
+        db.ledger_live.publish(LedgerEvent {
+            row,
+            attempts,
+            update: true,
+        });
+    }
+    Ok(())
 }

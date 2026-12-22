@@ -46,6 +46,7 @@
     {"route":"/admin/secrets/fields", "reason":"Owner-only JSON source for the secret field picker."},
     {"route":"/admin/assets/secret-picker.js", "reason":"JavaScript asset for the secret picker, not an HTML page."},
     {"route":"/admin/ledger/live", "reason":"Server-Sent Events, not a page. Keep the Ledger image with Live off."},
+    {"route":"/admin/ledger.csv", "reason":"CSV download of the filtered Ledger, not a page."},
     {"route":"/admin/routes/{name}/scores", "reason":"Read-only adaptive score fragment, shown within the Routes page."},
     {"route":"/admin/mcp/search", "reason":"Search result fragment for the MCP tool access picker."},
     {"route":"/admin/login", "reason":"Unauthenticated password form, not a dashboard page. It shows an optional Single sign-on button."},
