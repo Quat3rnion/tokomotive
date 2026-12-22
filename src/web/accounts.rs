@@ -108,7 +108,7 @@ pub(crate) const SELF_SERVICE: &[&str] = &[
     "/admin/settings/password",
     "/admin/oidc/link",
 ];
-pub(crate) const READ_ONLY_POSTS: &[&str] = &["/admin/routes/try"];
+pub(crate) const READ_ONLY_POSTS: &[&str] = &["/admin/route-try"];
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -276,10 +276,24 @@ pub(super) struct AccountView {
     pub id: i64,
     pub username: String,
     pub role: String,
+    pub local_login: bool,
+}
+pub(super) const NO_PASSWORD: &str =
+    "This account signs in with Single sign-on. It has no password here.";
+/// The username that `TOKOMOTIVE_ADMIN_PASSWORD` recovers.
+const RECOVERY_USERNAME: &str = "admin";
+/// Whether the account can log in with a password. `None`: no such account.
+pub(super) async fn local_login(st: &AppState, id: i64) -> anyhow::Result<Option<bool>> {
+    Ok(
+        sqlx::query_scalar("SELECT local_login FROM admin_accounts WHERE id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?,
+    )
 }
 pub(super) async fn list(st: &AppState) -> anyhow::Result<Vec<AccountView>> {
     Ok(
-        sqlx::query_as("SELECT id,username,role FROM admin_accounts ORDER BY username")
+        sqlx::query_as("SELECT id,username,role,local_login FROM admin_accounts ORDER BY username")
             .fetch_all(&st.db)
             .await?,
     )
@@ -295,17 +309,25 @@ struct AccountForm {
 fn valid_role(value: &str) -> bool {
     matches!(value, "owner" | "admin" | "viewer")
 }
+const BAD_ROLE: &str = "Choose Owner, Admin or Viewer.";
+const SHORT_PASSWORD: &str = "Use at least 8 characters for the password.";
+const TAKEN: &str = "This username is already in use. Choose another username.";
+const NOT_FOUND: &str = "Admin account not found. Reload the page.";
+
 async fn create_account(
     _: Admin,
     State(st): State<AppState>,
     Form(f): Form<AccountForm>,
 ) -> Response {
-    let username = tryform!(crate::admin::username(&f.username));
+    let username = match crate::admin::username(&f.username) {
+        Ok(username) => username,
+        Err(e) => return field_error("username", e),
+    };
     if !valid_role(&f.role) {
-        return bad("Choose Owner, Admin or Viewer.");
+        return field_error("role", BAD_ROLE);
     }
     if f.password.chars().count() < 8 {
-        return bad("Use at least 8 characters for the password.");
+        return field_error("password", SHORT_PASSWORD);
     }
     let hash = tryr!(crate::settings::hash_password(&f.password));
     match sqlx::query("INSERT INTO admin_accounts(username,password_hash,role) VALUES(?,?,?)")
@@ -315,15 +337,11 @@ async fn create_account(
         .execute(&st.db)
         .await
     {
-        Ok(_) => saved("/admin/settings#accounts", "Admin account added."),
-        Err(e) => {
-            let e: anyhow::Error = e.into();
-            if is_unique_violation(&e) {
-                bad("This username is already in use.")
-            } else {
-                internal(e)
-            }
-        }
+        Ok(r) => saved(
+            &format!("/admin/settings#account-{}", r.last_insert_rowid()),
+            &format!("Admin account {username} added."),
+        ),
+        Err(e) => account_error(e),
     }
 }
 async fn update_account(
@@ -332,12 +350,27 @@ async fn update_account(
     Path(id): Path<i64>,
     Form(f): Form<AccountForm>,
 ) -> Response {
-    let username = tryform!(crate::admin::username(&f.username));
+    let username = match crate::admin::username(&f.username) {
+        Ok(username) => username,
+        Err(e) => return field_error("username", e),
+    };
     if !valid_role(&f.role) {
-        return bad("Choose Owner, Admin or Viewer.");
+        return field_error("role", BAD_ROLE);
+    }
+    let Some(local) = tryr!(local_login(&st, id).await) else {
+        return bad(NOT_FOUND);
+    };
+    if !local && !f.password.is_empty() {
+        return field_error("password", NO_PASSWORD);
+    }
+    if !local && username.eq_ignore_ascii_case(RECOVERY_USERNAME) {
+        return field_error(
+            "username",
+            "The username admin is reserved for password recovery. Choose another username.",
+        );
     }
     if !f.password.is_empty() && f.password.chars().count() < 8 {
-        return bad("Use at least 8 characters for the password.");
+        return field_error("password", SHORT_PASSWORD);
     }
     let hash = tryr!(
         (!f.password.is_empty())
@@ -346,33 +379,45 @@ async fn update_account(
     );
     let result = sqlx::query("UPDATE admin_accounts SET username=?,role=?,password_hash=COALESCE(?,password_hash) WHERE id=?")
         .bind(username).bind(f.role).bind(hash).bind(id).execute(&st.db).await;
-    account_result(result, "Admin account saved.")
+    match result {
+        Ok(r) if r.rows_affected() > 0 => saved(
+            &format!("/admin/settings#account-{id}"),
+            &format!("Admin account {username} saved."),
+        ),
+        Ok(_) => bad(NOT_FOUND),
+        Err(e) => account_error(e),
+    }
 }
 async fn delete_account(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let result = sqlx::query("DELETE FROM admin_accounts WHERE id=?")
-        .bind(id)
-        .execute(&st.db)
-        .await;
-    account_result(result, "Admin account deleted.")
-}
-fn account_result(
-    result: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
-    message: &str,
-) -> Response {
+    let result: Result<Option<String>, _> =
+        sqlx::query_scalar("DELETE FROM admin_accounts WHERE id=? RETURNING username")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await;
     match result {
-        Ok(r) if r.rows_affected() > 0 => saved("/admin/settings#accounts", message),
-        Ok(_) => bad("Admin account not found. Reload the page."),
-        Err(e) if e.to_string().contains("Keep at least one Owner") => {
-            bad("Keep at least one Owner account.")
-        }
-        Err(e) => {
-            let e: anyhow::Error = e.into();
-            if is_unique_violation(&e) {
-                bad("This username is already in use.")
-            } else {
-                internal(e)
-            }
-        }
+        Ok(Some(username)) => saved(
+            "/admin/settings#accounts",
+            &format!("Admin account {username} deleted."),
+        ),
+        Ok(None) => bad(NOT_FOUND),
+        Err(e) => account_error(e),
+    }
+}
+fn account_error(e: sqlx::Error) -> Response {
+    let message = e.to_string();
+    if message.contains("Owner with a local password") {
+        return bad(
+            "Keep at least one Owner with a password. Give the Owner role to another account with a password first.",
+        );
+    }
+    if message.contains("Keep at least one Owner") {
+        return bad("Keep at least one Owner account.");
+    }
+    let e: anyhow::Error = e.into();
+    if is_unique_violation(&e) {
+        field_error("username", TAKEN)
+    } else {
+        internal(e)
     }
 }
 

@@ -552,7 +552,10 @@ async fn device_panel_is_admin_same_origin_and_exposes_no_device_secret() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers().get("hx-redirect").unwrap(), "/admin/providers");
+    assert_eq!(
+        r.headers().get("hx-redirect").unwrap(),
+        "/admin/providers#p-legacy"
+    );
     let paste = c
         .post(format!("{base}/admin/providers/legacy/oauth/paste"))
         .header("cookie", &cookie)

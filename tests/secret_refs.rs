@@ -1077,7 +1077,12 @@ async fn owner_only_references_and_public_http_denied() {
         )
         .await;
     assert!(!r.status().is_success());
-    assert!(r.text().await.unwrap().contains("store address denied"));
+    assert!(
+        r.text()
+            .await
+            .unwrap()
+            .contains("This address is not allowed.")
+    );
     sqlx::query("INSERT INTO admin_accounts(username,password_hash,role) VALUES('nonowner','fixture','admin')").execute(&a.st.db).await.unwrap();
     let account = tokomotive::admin::by_username(&a.st.db, "nonowner")
         .await

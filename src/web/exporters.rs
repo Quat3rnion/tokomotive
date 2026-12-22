@@ -35,13 +35,19 @@ async fn save(
 ) -> Response {
     let _guard = st.settings_write.lock().await;
     if f.name.trim().is_empty() || f.name.len() > 100 || f.name.chars().any(char::is_control) {
-        return form_error("Use a name with 1 to 100 bytes and no control characters.");
+        return field_error(
+            "name",
+            "Use a name with 1 to 100 bytes and no control characters.",
+        );
     }
     if !matches!(f.kind.as_str(), "datadog" | "maxim") {
-        return form_error("Select a listed exporter type.");
+        return field_error("kind", "Select a listed exporter type.");
     }
     if f.api_key.len() > 65536 || f.api_key.chars().any(char::is_control) {
-        return form_error("Use an API key with at most 65536 bytes and no control characters.");
+        return field_error(
+            "api_key",
+            "Use an API key with at most 65536 bytes and no control characters.",
+        );
     }
     if f.id.is_none()
         && tryr!(
@@ -81,13 +87,20 @@ async fn save(
     }
     let api_key = if f.api_key.is_empty() {
         match &old {
+            // A saved key belongs to its vendor; do not send it to another one.
+            Some(e) if e.kind != f.kind => {
+                return field_error(
+                    "api_key",
+                    "Enter the API key for the new vendor, or a key reference.",
+                );
+            }
             Some(e) => e.api_key.clone(),
-            None => return form_error("Set an API key or a key reference."),
+            None => return field_error("api_key", "Set an API key or a key reference."),
         }
     } else {
         match crate::settings::encode_provider_key(&st.secret_key, &f.api_key) {
             Ok(key) => key,
-            Err(_) => return form_error("Use a valid key or key reference."),
+            Err(_) => return field_error("api_key", "Use a valid key or key reference."),
         }
     };
     let e = Exporter {
@@ -117,40 +130,87 @@ async fn save(
         allow_private: !f.allow_private.is_empty(),
     };
     if let Err(error) = e.validate() {
-        return form_error(error);
+        let message = error.to_string();
+        return match invalid_field(&message) {
+            Some(field) => field_error(field, message),
+            None => form_error(message),
+        };
     }
     let url = match e.base_url().and_then(|s| Ok(reqwest::Url::parse(&s)?)) {
         Ok(url) => url,
-        Err(_) => return form_error("Select a listed site and a valid endpoint."),
+        Err(_) => return field_error("endpoint", "Select a listed site and a valid endpoint."),
     };
-    if crate::secrets::adapters::webhook_client(&url, e.allow_private, &st.egress)
-        .await
-        .is_err()
+    // A dead destination must not stop the Operator from disabling it.
+    let disables_saved = !e.enabled
+        && old.as_ref().is_some_and(|old| {
+            old.allow_private == e.allow_private && old.base_url().ok() == e.base_url().ok()
+        });
+    if !disables_saved
+        && let Err(failure) =
+            crate::secrets::adapters::webhook_client(&url, e.allow_private, &st.egress).await
     {
-        return form_error("URL denied. Use HTTPS; private HTTP needs explicit permission.");
+        let field = if e.endpoint.is_empty() {
+            "site"
+        } else {
+            "endpoint"
+        };
+        return field_error(field, super::secrets::address_problem(failure.0));
     }
     let result = sqlx::query("INSERT INTO exporters(id,name,kind,site,endpoint,repo_id,api_key,spans,metrics,enabled,sample_rate,include_bodies,tag_allowlist,batch_size,interval_ms,allow_private) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,site=excluded.site,endpoint=excluded.endpoint,repo_id=excluded.repo_id,api_key=excluded.api_key,spans=excluded.spans,metrics=excluded.metrics,enabled=excluded.enabled,sample_rate=excluded.sample_rate,include_bodies=excluded.include_bodies,tag_allowlist=excluded.tag_allowlist,batch_size=excluded.batch_size,interval_ms=excluded.interval_ms,allow_private=excluded.allow_private")
         .bind(f.id).bind(&e.name).bind(&e.kind).bind(&e.site).bind(&e.endpoint).bind(&e.repo_id).bind(&e.api_key)
         .bind(e.spans).bind(e.metrics).bind(e.enabled).bind(e.sample_rate).bind(e.include_bodies).bind(&e.tag_allowlist)
         .bind(e.batch_size).bind(e.interval_ms).bind(e.allow_private).execute(&st.db).await;
-    if result.is_err() {
-        return form_error("Cannot save exporter. Use a unique name and valid limits.");
-    }
+    let id = match result {
+        Ok(done) => f.id.unwrap_or_else(|| done.last_insert_rowid()),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            return field_error("name", "Another exporter has this name. Use another name.");
+        }
+        Err(_) => return form_error("Cannot save the exporter. Check the limits and try again."),
+    };
     tryr!(st.exporters.reload(&st.db).await);
-    saved("/admin/settings#exporters", "Exporter saved.")
+    saved(
+        &format!("/admin/settings#exporter-{id}"),
+        &format!("Exporter {} saved.", e.name),
+    )
+}
+/// The form field that an [`Exporter::validate`] message is about.
+fn invalid_field(message: &str) -> Option<&'static str> {
+    [
+        ("sample rate", "sample_rate"),
+        ("batch size", "batch_size"),
+        ("interval from", "interval_ms"),
+        ("Select tags", "tag_allowlist"),
+        ("spans", "spans"),
+        ("log repository", "repo_id"),
+        ("HTTP or HTTPS origin", "endpoint"),
+    ]
+    .into_iter()
+    .find(|(part, _)| message.contains(part))
+    .map(|(_, field)| field)
 }
 async fn delete(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
     let _guard = st.settings_write.lock().await;
-    tryr!(
-        sqlx::query("DELETE FROM exporters WHERE id=?")
+    let name: Option<String> = tryr!(
+        sqlx::query_scalar("DELETE FROM exporters WHERE id=? RETURNING name")
             .bind(id)
-            .execute(&st.db)
+            .fetch_optional(&st.db)
             .await
     );
     tryr!(st.exporters.reload(&st.db).await);
-    saved("/admin/settings#exporters", "Exporter deleted.")
+    match name {
+        Some(name) => saved(
+            "/admin/settings#exporters",
+            &format!("Exporter {name} deleted."),
+        ),
+        None => form_error("This exporter was deleted. Reload the page."),
+    }
 }
-async fn test(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+async fn test(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
     // Never accept destination or credential fields from an unsaved form.
     let exporter: Exporter = match tryr!(
         sqlx::query_as("SELECT * FROM exporters WHERE id=?")
@@ -161,5 +221,11 @@ async fn test(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Resp
         Some(e) => e,
         None => return StatusCode::NOT_FOUND.into_response(),
     };
-    axum::Json(crate::exporters::test(&st, &exporter).await).into_response()
+    let delivery = crate::exporters::test(&st, &exporter).await;
+    // The dashboard shows a sentence; scripts get the result as JSON.
+    if headers.contains_key("hx-request") {
+        delivery.sentence().into_response()
+    } else {
+        axum::Json(delivery).into_response()
+    }
 }

@@ -25,7 +25,7 @@ pub(super) struct RefreshState {
     in_doubt_since: Option<i64>,
     in_doubt_attempts: u32,
 }
-enum Failure {
+pub(super) enum Failure {
     Transient,
     Ambiguous,
     Rejected,
@@ -227,7 +227,7 @@ impl OAuthManager {
         }
         Ok(())
     }
-    async fn refresh_response(
+    pub(super) async fn refresh_response(
         &self,
         name: &str,
         config: &FlowConfig,

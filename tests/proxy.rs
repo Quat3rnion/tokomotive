@@ -353,7 +353,7 @@ priority=-1
         .unwrap();
     let tried = e
         .http
-        .post(format!("{}/admin/routes/try", e.proxy))
+        .post(format!("{}/admin/route-try", e.proxy))
         .header("cookie", "tokomotive_session=resolve")
         .header("hx-request", "true")
         .form(&[("model", "live-id".into()), ("key_id", key_id.to_string())])

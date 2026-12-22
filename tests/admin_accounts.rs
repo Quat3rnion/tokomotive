@@ -647,7 +647,7 @@ async fn every_mutating_route_enforces_the_role_matrix_and_hides_viewer_forms() 
                 | "/admin/logout"
                 | "/admin/settings/password"
                 | "/admin/oidc/link"
-                | "/admin/routes/try"
+                | "/admin/route-try"
         ) {
             continue;
         }
@@ -779,13 +779,13 @@ async fn viewer_can_try_model_resolution_without_mutation_or_upstream_calls() {
             .await
             .unwrap();
     assert!(page.contains("Try a model name"));
-    assert!(page.contains("action=\"/admin/routes/try\""));
+    assert!(page.contains("action=\"/admin/route-try\""));
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit")
         .fetch_one(&a.st.db)
         .await
         .unwrap();
     let r = a
-        .post("/admin/routes/try", &viewer, &[("model", "deepseek")])
+        .post("/admin/route-try", &viewer, &[("model", "deepseek")])
         .await;
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();

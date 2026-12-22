@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Single sign-on - Tokomotive{% endblock %}
+{% block nav_settings %}aria-current="page"{% endblock %}
 {% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="/admin/settings">Settings</a></li><li><span aria-current="page">Single sign-on</span></li></ol></nav>
 <h1>Single sign-on</h1>
-<p><a href="/admin/settings">Settings</a> / Single sign-on</p>
 <section class="panel" aria-labelledby="oidc-h">
 <h2 id="oidc-h">OpenID Connect</h2>
 <p>The local Owner password stays available for recovery. Accounts match by issuer and subject, not by email.</p>
@@ -11,7 +12,7 @@
 <div class="fields">
 <div class="field wide"><label for="issuer">Issuer URL</label><input id="issuer" name="issuer" type="url" value="{{ c.issuer }}" placeholder="https://auth.example.com/application/o/tokomotive/"></div>
 <div class="field wide"><label for="public-base">Public base URL</label><input id="public-base" name="public_base_url" type="url" value="{{ c.public_base_url }}" placeholder="https://llm.example.com"><p class="hint">Use the fixed browser address of Tokomotive, without a path. Request headers do not set this address.</p></div>
-<div class="field wide"><label for="redirect">Redirect URI</label><div class="copy-row"><input id="redirect" readonly value="{{ redirect_uri }}"><button type="button" class="ghost" data-copy="{{ redirect_uri }}">Copy redirect URI</button></div><p class="hint">Save the public base URL first. Paste this exact URI into the identity provider.</p></div>
+<div class="field wide"><label for="redirect">Redirect URI</label><div class="copy-row"><input id="redirect" readonly value="{{ redirect_uri }}"><button type="button" class="ghost" data-copy="{{ redirect_uri }}">Copy redirect URI</button></div><p class="hint">Paste this exact URI into the identity provider, and save this form before you test sign-in.</p></div>
 <div class="field"><label for="client-id">Client ID</label><input id="client-id" name="client_id" value="{{ c.client_id }}" autocomplete="off"></div>
 <div class="field"><label for="client-secret">New client secret</label><input id="client-secret" name="client_secret" type="password" autocomplete="new-password"><p class="hint">{% if secret_set %}A secret is set. Leave blank to keep it.{% else %}No secret is set.{% endif %} The Master Key encrypts this value.</p></div>
 <div class="field"><label for="scopes">Scopes</label><input id="scopes" name="scopes" value="{{ c.scopes }}"></div>
@@ -24,7 +25,7 @@
 <fieldset class="stack"><legend>Group-to-role mappings</legend>
 <p class="hint">Group names are case-sensitive. The strongest matching role applies at each sign-in. Clear a group to remove its row. At most 64 rows.</p>
 <div id="oidc-mappings" class="stack">
-{% for m in c.mappings %}<div class="row oidc-mapping"><div class="field"><label for="group-{{ loop.index0 }}">Group name</label><input id="group-{{ loop.index0 }}" name="group_{{ loop.index0 }}" value="{{ m.group }}" maxlength="256"></div><div class="field"><label for="role-{{ loop.index0 }}">Role</label><span class="cb" data-picker="single" data-kind="role" data-strict data-endpoint="/admin/oidc/roles"><select id="role-{{ loop.index0 }}" name="role_{{ loop.index0 }}"><option value="viewer"{% if m.role == "viewer" %} selected{% endif %}>Viewer</option><option value="admin"{% if m.role == "admin" %} selected{% endif %}>Admin</option><option value="owner"{% if m.role == "owner" %} selected{% endif %}>Owner</option></select></span></div><button class="ghost" type="button" data-remove-mapping>Remove row</button></div>{% endfor %}
+{% for m in c.mappings %}<div class="row oidc-mapping"><div class="field"><label for="group-{{ loop.index0 }}">Group name</label><input id="group-{{ loop.index0 }}" name="group_{{ loop.index0 }}" value="{{ m.group }}" maxlength="256"></div><div class="field"><label for="role-{{ loop.index0 }}">Role</label><select id="role-{{ loop.index0 }}" name="role_{{ loop.index0 }}"><option value="viewer"{% if m.role == "viewer" %} selected{% endif %}>Viewer</option><option value="admin"{% if m.role == "admin" %} selected{% endif %}>Admin</option><option value="owner"{% if m.role == "owner" %} selected{% endif %}>Owner</option></select></div><button class="ghost" type="button" data-remove-mapping>Remove row</button></div>{% endfor %}
 </div>
 <button type="button" class="ghost" id="oidc-add-mapping">Add mapping</button>
 </fieldset>
@@ -54,10 +55,24 @@
     if (rows.children.length >= 64) return;
     const row = document.createElement('div'); row.className = 'row oidc-mapping';
     const i = rows.children.length;
-    row.innerHTML = '<div class="field"><label for="group-' + i + '">Group name</label><input id="group-' + i + '" name="group_' + i + '" maxlength="256"></div><div class="field"><label for="role-' + i + '">Role</label><span class="cb" data-picker="single" data-kind="role" data-strict data-endpoint="/admin/oidc/roles"><select id="role-' + i + '" name="role_' + i + '"><option value="viewer">Viewer</option><option value="admin">Admin</option><option value="owner">Owner</option></select></span></div><button class="ghost" type="button" data-remove-mapping>Remove row</button>';
-    rows.append(row); if (window.toko && toko.pickers) toko.pickers(row); row.querySelector('input').focus();
+    row.innerHTML = '<div class="field"><label for="group-' + i + '">Group name</label><input id="group-' + i + '" name="group_' + i + '" maxlength="256"></div><div class="field"><label for="role-' + i + '">Role</label><select id="role-' + i + '" name="role_' + i + '"><option value="viewer">Viewer</option><option value="admin">Admin</option><option value="owner">Owner</option></select></div><button class="ghost" type="button" data-remove-mapping>Remove row</button>';
+    rows.append(row); row.querySelector('input').focus();
   });
-  rows.addEventListener('click', e => { if (e.target.closest('[data-remove-mapping]')) { e.target.closest('.oidc-mapping').remove(); renumber(); } });
+  rows.addEventListener('click', e => {
+    if (!e.target.closest('[data-remove-mapping]')) return;
+    const row = e.target.closest('.oidc-mapping');
+    const next = row.nextElementSibling;
+    row.remove();
+    renumber();
+    (next ? next.querySelector('input') : document.getElementById('oidc-add-mapping')).focus();
+  });
+  // The redirect URI follows the public base URL, also before a save.
+  const base = document.getElementById('public-base');
+  base.addEventListener('input', () => {
+    const uri = base.value.trim().replace(/\/+$/, '') + '/admin/oidc/callback';
+    document.getElementById('redirect').value = uri;
+    form.querySelector('[data-copy]').dataset.copy = uri;
+  });
   form.addEventListener('submit', renumber);
 })();
 </script>

@@ -1,4 +1,5 @@
 //! A structured rule list. Form order is rule order; IDs survive moves and saves.
+use super::settings::STALE_ROUTE;
 use super::*;
 use crate::route_rules::{Action, Canary, Conditions, Rule};
 use std::collections::BTreeMap;
@@ -209,6 +210,17 @@ pub(super) struct Editor {
     routes: Vec<String>,
     deployments: Vec<(String, String)>,
     error: String,
+    /// Digest of the stored Route that this form was drawn from.
+    rev: String,
+}
+/// The digest of a Route configuration and its rules.
+async fn revision(st: &AppState, route: &str) -> anyhow::Result<Option<String>> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT config_json,rules FROM routes WHERE name=?")
+            .bind(route)
+            .fetch_optional(&st.db)
+            .await?;
+    Ok(row.map(|(config, rules)| super::settings::rev(&[&config, &rules])))
 }
 impl Editor {
     fn label<'a>(&self, choices: &'a [(String, String)], id: &'a str) -> &'a str {
@@ -218,6 +230,9 @@ impl Editor {
             .map_or(id, |(_, label)| label.as_str())
     }
     pub(super) async fn load(st: &AppState, route: &str) -> anyhow::Result<Self> {
+        let rev = revision(st, route)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Route not found."))?;
         let rules = crate::route_rules::load(&st.db, route).await?;
         let mut rows = rules
             .iter()
@@ -232,8 +247,8 @@ impl Editor {
             .find(|r| r.name == route)
             .ok_or_else(|| anyhow::anyhow!("Route not found."))?;
         Ok(Self {
-            route:route.into(),rows,error:String::new(),
-            keys:sqlx::query_as("SELECT CAST(k.id AS TEXT),u.name || ' / ' || k.label FROM virtual_keys k JOIN users u ON u.id=k.user_id ORDER BY u.name,k.id LIMIT 200").fetch_all(&st.db).await?,
+            route:route.into(),rows,error:String::new(),rev,
+            keys:sqlx::query_as("SELECT CAST(k.id AS TEXT),u.name || ' / ' || CASE k.label WHEN '' THEN k.prefix || '…' ELSE k.label || ' (' || k.prefix || '…)' END FROM virtual_keys k JOIN users u ON u.id=k.user_id ORDER BY u.name,k.id LIMIT 200").fetch_all(&st.db).await?,
             users:sqlx::query_as("SELECT CAST(id AS TEXT),name FROM users ORDER BY name LIMIT 200").fetch_all(&st.db).await?,
             teams:sqlx::query_as("SELECT CAST(id AS TEXT),name FROM teams ORDER BY name LIMIT 200").fetch_all(&st.db).await?,
             routes:table.routes.iter().map(|r|r.name.clone()).collect(),
@@ -257,31 +272,49 @@ async fn save(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    let submitted = pairs
+        .iter()
+        .find(|(k, _)| k == "rev")
+        .map(|(_, v)| v.clone());
     let rows = match rows(pairs) {
         Ok(r) => r,
         Err(e) => return form_error(e),
+    };
+    let Some(current) = tryr!(revision(&st, &name).await) else {
+        return form_error("Route not found.");
     };
     let existing = tryr!(crate::route_rules::load(&st.db, &name).await);
     let table = st.router_table();
     let Some(route) = table.routes.iter().find(|r| r.name == name) else {
         return form_error("Route not found.");
     };
-    let result = match parse(&rows, &existing, &table, route) {
-        Ok(rules) => match crate::route_rules::validate_graph(&st.db, &name, &rules).await {
-            Ok(()) => Ok(rules),
+    let result = if submitted.as_ref().is_some_and(|rev| rev != &current) {
+        Err(RuleError::general(STALE_ROUTE))
+    } else {
+        match parse(&rows, &existing, &table, route) {
+            Ok(rules) => match tryr!(check_stored(&st, &name, &rows, &rules).await) {
+                Ok(()) => Ok(rules),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
+        }
     };
     let rules = match result {
         Ok(rules) => rules,
         Err(e) => {
             if headers.get("hx-request").is_some_and(|v| v == "true") {
-                return form_error(e);
+                return match e.field {
+                    Some(field) => field_error(&field, e.message),
+                    None => form_error(e.message),
+                };
             }
             let mut editor = tryr!(Editor::load(&st, &name).await);
             editor.rows = rows;
-            editor.error = e.to_string();
+            editor.error = e.message;
+            // A second submit of the stale page stays refused.
+            if let Some(rev) = submitted {
+                editor.rev = rev;
+            }
             let page = ErrorPage {
                 base: Base::new(&st),
                 editor: tryr!(editor.render()),
@@ -297,7 +330,113 @@ async fn save(
             .execute(&st.db)
             .await
     );
-    saved("/admin/routes", &format!("Route {name} rules saved."))
+    saved(
+        &format!("/admin/routes#r-{name}"),
+        &format!("Route {name} rules saved."),
+    )
+}
+
+/// A refused rule list: the message and the form field that it is about.
+struct RuleError {
+    field: Option<String>,
+    message: String,
+}
+impl RuleError {
+    fn general(message: impl Into<String>) -> Self {
+        Self {
+            field: None,
+            message: message.into(),
+        }
+    }
+    /// An error of one rule: `rule[2][model]`, "Rule 3 (pilot): ...".
+    fn at(row: &Row, field: &str, message: impl std::fmt::Display) -> Self {
+        let number = row.key.parse::<usize>().map_or(0, |n| n + 1);
+        let name = row.value("name").trim();
+        let name = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" ({name})")
+        };
+        Self {
+            field: Some(format!("rule[{}][{field}]", row.key)),
+            message: format!("Rule {number}{name}: {message}"),
+        }
+    }
+}
+
+/// A blank name is allowed only on a new row that has no settings.
+fn untouched(row: &Row) -> bool {
+    let blank = Row::blank(0);
+    row.value("id").is_empty()
+        && row.fields.iter().all(|(field, values)| {
+            matches!(field.as_str(), "id" | "name" | "enabled" | "remove")
+                || values
+                    .iter()
+                    .all(|v| v.is_empty() || v == blank.value(field))
+        })
+}
+
+/// The checks that need the stored records: identities and the Route graph.
+async fn check_stored(
+    st: &AppState,
+    name: &str,
+    rows: &[Row],
+    rules: &[Rule],
+) -> anyhow::Result<Result<(), RuleError>> {
+    let kept: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.value("remove") != "on" && !r.value("name").trim().is_empty())
+        .collect();
+    for (row, rule) in kept.iter().zip(rules) {
+        for (id, field, noun, sql) in [
+            (
+                rule.conditions.key_id,
+                "key_id",
+                "Virtual Key",
+                "SELECT EXISTS(SELECT 1 FROM virtual_keys WHERE id=?)",
+            ),
+            (
+                rule.conditions.user_id,
+                "user_id",
+                "User",
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=?)",
+            ),
+            (
+                rule.conditions.team_id,
+                "team_id",
+                "Team",
+                "SELECT EXISTS(SELECT 1 FROM teams WHERE id=?)",
+            ),
+        ] {
+            let Some(id) = id else { continue };
+            let found: bool = sqlx::query_scalar(sql).bind(id).fetch_one(&st.db).await?;
+            if !found {
+                return Ok(Err(RuleError::at(
+                    row,
+                    field,
+                    format!("This {noun} no longer exists. Choose another {noun} or Any."),
+                )));
+            }
+        }
+    }
+    let Err(error) = crate::route_rules::validate_graph(&st.db, name, rules).await else {
+        return Ok(Ok(()));
+    };
+    // Name the first rule that breaks the graph.
+    for (i, row) in kept.iter().enumerate() {
+        if crate::route_rules::validate_graph(&st.db, name, &rules[..=i])
+            .await
+            .is_err()
+        {
+            let field = if matches!(rules[i].action, Action::Route { .. }) {
+                "target_route"
+            } else {
+                "canary_route"
+            };
+            return Ok(Err(RuleError::at(row, field, error)));
+        }
+    }
+    Err(error)
 }
 
 fn parse(
@@ -305,37 +444,26 @@ fn parse(
     existing: &[Rule],
     table: &crate::routing::RouterTable,
     route: &crate::routing::Route,
-) -> anyhow::Result<Vec<Rule>> {
+) -> Result<Vec<Rule>, RuleError> {
     let mut rules: Vec<Rule> = Vec::new();
     for row in rows {
         let get = |k: &str| row.value(k);
+        let fail = |field: &str, message: &str| RuleError::at(row, field, message);
         if get("remove") == "on" {
             continue;
         }
         if get("name").trim().is_empty() {
-            anyhow::ensure!(
-                [
-                    "deployments",
-                    "target_route",
-                    "message",
-                    "header_name",
-                    "header_value",
-                    "model",
-                    "key_id",
-                    "user_id",
-                    "team_id",
-                    "canary_percent"
-                ]
-                .iter()
-                .all(|k| get(k).is_empty()),
-                "Enter a name for each rule."
-            );
+            if !untouched(row) {
+                return Err(fail("name", "Enter a name for this rule."));
+            }
             continue;
         }
-        anyhow::ensure!(
-            rules.len() < 32 && get("name").len() <= 80,
-            "Use at most 32 rules and names of at most 80 characters."
-        );
+        if rules.len() >= 32 {
+            return Err(fail("name", "Use at most 32 rules."));
+        }
+        if get("name").len() > 80 {
+            return Err(fail("name", "Use a name of at most 80 characters."));
+        }
         let primary_action = action(row, false, table, route)?;
         let mut conditions = serde_json::Map::new();
         for k in [
@@ -359,50 +487,48 @@ fn parse(
             if v.is_empty() {
                 continue;
             }
-            let value = if matches!(
-                k,
-                "key_id"
-                    | "user_id"
-                    | "team_id"
-                    | "min_tokens"
-                    | "max_tokens"
-                    | "stream"
-                    | "has_tools"
-                    | "has_images"
-            ) {
-                serde_json::from_str(v)
-                    .map_err(|_| anyhow::anyhow!("Use a valid value for {k}."))?
-            } else {
-                serde_json::Value::String(v.into())
+            let value: Option<serde_json::Value> = match k {
+                "key_id" | "user_id" | "team_id" => v.parse::<i64>().ok().map(Into::into),
+                "min_tokens" | "max_tokens" => v.parse::<u64>().ok().map(Into::into),
+                "stream" | "has_tools" | "has_images" => v.parse::<bool>().ok().map(Into::into),
+                _ => Some(v.into()),
+            };
+            let Some(value) = value else {
+                return Err(fail(k, "Use a whole number, 0 or more, or a listed value."));
             };
             conditions.insert(k.into(), value);
         }
-        let conditions: Conditions = serde_json::from_value(serde_json::Value::Object(conditions))?;
-        conditions.validate()?;
+        let conditions: Conditions = serde_json::from_value(serde_json::Value::Object(conditions))
+            .map_err(|_| fail("name", "Check the conditions of this rule."))?;
+        conditions
+            .validate()
+            .map_err(|(field, message)| fail(field, message))?;
         let original = existing.iter().find(|r| r.id == get("id"));
-        anyhow::ensure!(
-            get("id").is_empty() || original.is_some(),
-            "The rule changed. Reload the Route."
-        );
+        if !get("id").is_empty() && original.is_none() {
+            return Err(fail("name", "The rule changed. Reload the Route."));
+        }
         let id = original
             .map(|r| r.id.clone())
             .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()));
-        anyhow::ensure!(
-            !rules
-                .iter()
-                .any(|r| r.id == id || r.name == get("name").trim()),
-            "Use a different name for each rule."
-        );
+        if rules
+            .iter()
+            .any(|r| r.id == id || r.name == get("name").trim())
+        {
+            return Err(fail("name", "Use a different name for each rule."));
+        }
         let canary = if get("canary_percent").is_empty() {
             None
         } else {
             let p = get("canary_percent").parse::<f64>().unwrap_or(f64::NAN);
-            anyhow::ensure!(
-                p.is_finite()
-                    && (0.0..=100.0).contains(&p)
-                    && (p * 100.0 - (p * 100.0).round()).abs() < 0.000001,
-                "Use a Canary percentage from 0 to 100, with at most two decimal places."
-            );
+            if !(p.is_finite()
+                && (0.0..=100.0).contains(&p)
+                && (p * 100.0 - (p * 100.0).round()).abs() < 0.000001)
+            {
+                return Err(fail(
+                    "canary_percent",
+                    "Use a Canary percentage from 0 to 100, with at most two decimal places.",
+                ));
+            }
             let salt = if get("salt").is_empty() {
                 original
                     .and_then(|r| r.canary.as_ref())
@@ -411,10 +537,12 @@ fn parse(
             } else {
                 get("salt").into()
             };
-            anyhow::ensure!(
-                salt.len() <= 128,
-                "Use at most 128 characters for the Canary salt."
-            );
+            if salt.len() > 128 {
+                return Err(fail(
+                    "salt",
+                    "Use at most 128 characters for the Canary salt.",
+                ));
+            }
             Some(Canary {
                 percent_bp: (p * 100.0).round() as u16,
                 salt,
@@ -438,55 +566,64 @@ fn action(
     canary: bool,
     table: &crate::routing::RouterTable,
     route: &crate::routing::Route,
-) -> anyhow::Result<Action> {
-    match row.value(if canary { "canary_action" } else { "action" }) {
+) -> Result<Action, RuleError> {
+    let (kind, set, target) = if canary {
+        ("canary_action", "canary_deployments", "canary_route")
+    } else {
+        ("action", "deployments", "target_route")
+    };
+    match row.value(kind) {
         "deployments" => {
+            let choose = || RuleError::at(row, set, "Choose Deployments from this Route.");
             let deployments: Vec<(String, String)> = row
                 .fields
-                .get(if canary {
-                    "canary_deployments"
-                } else {
-                    "deployments"
-                })
+                .get(set)
                 .into_iter()
                 .flatten()
                 .filter(|v| !v.is_empty())
                 .map(|v| serde_json::from_str(v))
-                .collect::<Result<_, _>>()?;
-            anyhow::ensure!(
-                !deployments.is_empty()
-                    && deployments.iter().all(|(p, m)| route
+                .collect::<Result<_, _>>()
+                .map_err(|_| choose())?;
+            if deployments.is_empty()
+                || !deployments.iter().all(|(p, m)| {
+                    route
                         .deployments
                         .iter()
-                        .any(|d| &d.provider == p && &d.model == m)),
-                "Choose Deployments from this Route."
-            );
+                        .any(|d| &d.provider == p && &d.model == m)
+                })
+            {
+                return Err(choose());
+            }
             Ok(Action::Deployments { deployments })
         }
         "route" => {
-            let target = row.value(if canary {
-                "canary_route"
-            } else {
-                "target_route"
-            });
-            anyhow::ensure!(
-                table.routes.iter().any(|r| r.name == target),
-                "Choose an existing target Route."
-            );
-            Ok(Action::Route {
-                route: target.into(),
-            })
+            let name = row.value(target);
+            if !table.routes.iter().any(|r| r.name == name) {
+                return Err(RuleError::at(
+                    row,
+                    target,
+                    "Choose an existing target Route.",
+                ));
+            }
+            Ok(Action::Route { route: name.into() })
         }
         "reject" if !canary => {
             let message = row.value("message");
-            anyhow::ensure!(
-                !message.trim().is_empty() && message.len() <= 500,
-                "Enter a rejection message of at most 500 characters."
-            );
+            if message.trim().is_empty() || message.len() > 500 {
+                return Err(RuleError::at(
+                    row,
+                    "message",
+                    "Enter a rejection message of at most 500 characters.",
+                ));
+            }
             Ok(Action::Reject {
                 message: message.into(),
             })
         }
-        _ => anyhow::bail!("Choose a Deployment set, Route or rejection action."),
+        _ => Err(RuleError::at(
+            row,
+            kind,
+            "Choose a Deployment set, Route or rejection action.",
+        )),
     }
 }

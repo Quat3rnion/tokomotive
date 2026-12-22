@@ -6,6 +6,10 @@
   <p><a href="{{ device.verification_url }}" target="_blank" rel="noopener noreferrer">Open the verification page (opens in a new tab)</a>. Sign in to the Provider and enter the code.</p>
   <p role="status">Waiting for approval. Expires in {{ device.remaining_secs }} seconds.</p>
   <p class="hint">Keep this panel open. It connects automatically after approval.</p>
+  <noscript>
+    <p class="hint">Without JavaScript, this panel does not update. After you approve the code, select Check status.</p>
+    <form method="post" action="/admin/providers/{{ name }}/{{ path }}/device/status?attempt={{ device.attempt }}"><button>Check status</button></form>
+  </noscript>
   {% else if device.state == "denied" %}
   <p role="status">Sign-in was refused. Start again when you are ready.</p>
   {% else if device.state == "expired" %}
@@ -14,6 +18,7 @@
   <p role="status">Device sign-in failed. Start again{% if paste %}, or use the redirect URL{% endif %}.</p>
   {% endif %}
   <div class="row">
+    <button type="button" class="ghost" onclick="this.closest('.signin').replaceChildren()">Cancel</button>
     {% if device.state != "pending" %}<form method="post" action="/admin/providers/{{ name }}/{{ path }}/start" hx-post="/admin/providers/{{ name }}/{{ path }}/start" hx-target="closest .signin" hx-swap="innerHTML"><button>Sign in again</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
     {% if paste %}<form method="post" action="/admin/providers/{{ name }}/{{ path }}/paste" hx-post="/admin/providers/{{ name }}/{{ path }}/paste" hx-target="closest .signin" hx-swap="innerHTML"><button class="ghost">Paste the redirect URL instead</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
   </div>

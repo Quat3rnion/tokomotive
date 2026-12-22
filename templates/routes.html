@@ -8,6 +8,7 @@
   <label>Provider {% call picker::entity("", "deployment_provider", provider, "providers", providers, "Choose a Provider", false) %}</label>
   <label>Upstream model {% call picker::model("", "deployment_model", model, "single", "provider,model,models.dev", "deployment_provider", "", "", "wide", false) %}</label>
   <label data-weight>Weight <input name="deployment_weight" type="number" min="1" step="1" value="{{ weight }}" inputmode="numeric"></label>
+  {% if !provider.is_empty() %}<a href="/admin/providers#p-{{ provider }}" aria-label="Go to Provider {{ provider }}">View {{ provider }}</a>{% endif %}
   <span class="row-tools" data-tools hidden>
     <button type="button" class="ghost" data-move="-1" aria-label="Move Deployment up">Up</button>
     <button type="button" class="ghost" data-move="1" aria-label="Move Deployment down">Down</button>
@@ -47,7 +48,7 @@
 <div class="row">
 <label>Semantic cache <select name="semantic_enabled"><option value="off"{% if !p.enabled %} selected{% endif %}>Off</option><option value="on"{% if p.enabled %} selected{% endif %}>On</option></select></label>
 <label>Embedding model {% call picker::model(id, "semantic_embedding_model", p.embedding_model, "single", "route,model,provider", "", "", "", "wide", false) %}</label>
-<label>Cosine threshold <input name="semantic_threshold" type="number" min="0" max="1" step="0.001" value="{{ p.threshold }}" required></label>
+<label>Cosine threshold <input name="semantic_threshold" type="number" min="0" max="1" step="any" value="{{ p.threshold }}" required></label>
 <label>Semantic scope <select name="semantic_scope"><option value="key"{% if p.scope.as_str() == "key" %} selected{% endif %}>Virtual Key</option><option value="team"{% if p.scope.as_str() == "team" %} selected{% endif %}>Team</option><option value="global"{% if p.scope.as_str() == "global" %} selected{% endif %}>Global</option></select></label>
 <label>Semantic lifetime (seconds) <input name="semantic_ttl_secs" type="number" min="1" value="{{ p.ttl_secs }}" required></label>
 <label>Text to embed <select name="semantic_input"><option value="last_user"{% if p.input.as_str() == "last_user" %} selected{% endif %}>Last user message</option><option value="conversation"{% if p.input.as_str() == "conversation" %} selected{% endif %}>Whole conversation</option></select></label>
@@ -64,7 +65,7 @@
 <section class="panel" aria-labelledby="try-model-h">
   <h2 id="try-model-h">Try a model name</h2>
   <p class="hint">Read-only. No upstream request is sent. Without a Virtual Key, use all API-key Providers and no subscriptions. The picker shows the first 200 keys.</p>
-  <form method="post" action="/admin/routes/try" hx-post="/admin/routes/try" hx-target="#model-resolution" class="stack">
+  <form method="post" action="/admin/route-try" hx-post="/admin/route-try" hx-target="#model-resolution" class="stack">
     <div class="fields">
       <div class="field"><label for="try-model">Model name</label>{% call picker::model("try-model", "model", "", "single", "-", "", "deepseek", "", "", true) %}</div>
       <div class="field"><label for="try-key">Virtual Key (optional)</label><select id="try-key" name="key_id"><option value="">No Virtual Key</option>{% for (id,label) in key_choices %}<option value="{{ id }}">{{ label }}</option>{% endfor %}</select></div>
@@ -75,20 +76,38 @@
   <div id="model-resolution" role="status" aria-live="polite"></div>
 </section>
 {% if providers.is_empty() %}
-<p class="empty">Add a Provider before you add a Route. <a href="/admin/providers">Go to Providers</a></p>
+<p class="empty">{% if base.viewer %}No Routes yet.{% else %}Add a Provider before you add a Route. <a href="/admin/providers">Go to Providers</a>{% endif %}</p>
+{% else if routes.is_empty() && !search.is_empty() %}
+<p class="empty">No Route name contains "{{ search }}". <a href="/admin/routes">Clear the search</a></p>
 {% else if routes.is_empty() %}
-<p class="empty">No Routes yet. A Route is optional: clients can also send a Model name or provider/model. Add a Route below to spread requests or to add Fallbacks.</p>
+<p class="empty">No Routes yet. A Route is optional: clients can also send a Model name or provider/model.{% if !base.viewer %} Add a Route below to spread requests or to add Fallbacks.{% endif %}</p>
 {% endif %}
 {% for r in routes %}
 <section class="panel" id="r-{{ r.name }}" aria-labelledby="r-{{ r.name }}-h">
 <div class="toolbar">
   <h2 id="r-{{ r.name }}-h">{{ r.name }}</h2>
-  <div class="end"><form class="inline" method="post" action="/admin/routes/{{ r.name }}/delete" data-confirm="Delete Route {{ r.name }}? Clients that send this model name get an error."><button class="danger" aria-label="Delete Route {{ r.name }}">Delete route</button></form></div>
+  <button type="button" class="ghost" data-copy="{{ r.name }}" aria-label="Copy Route name {{ r.name }}">Copy</button>
+  <div class="end"><form class="inline" method="post" action="/admin/routes/{{ r.name }}/delete" data-confirm="Delete Route {{ r.name }}? Clients that send this model name get an error, unless a Model or the Route for unknown model names takes the request."><button class="danger" aria-label="Delete Route {{ r.name }}">Delete route</button></form></div>
 </div>
-<p class="muted">Active pinned sessions: {{ r.active_sessions }}</p>
-{% if r.strategy == "adaptive" %}<div hx-get="/admin/routes/{{ r.name }}/scores" hx-trigger="load, every 5s" hx-swap="innerHTML"><a href="/admin/routes/{{ r.name }}/scores">View live adaptive scores</a></div>{% endif %}
+<p class="muted">Active pinned sessions: {{ r.active_sessions }} · <a href="/admin/ledger?model={{ r.name }}" aria-label="Ledger Entries of Route {{ r.name }}">View Ledger Entries</a></p>
+{% if !r.rule_ids.is_empty() %}<p class="hint">Ledger Entries by rule:{% for (id, name) in r.rule_ids.iter() %} <a href="/admin/ledger?rule={{ id }}">{{ name }}</a>{% endfor %}</p>{% endif %}
+{% if base.viewer %}
+<dl class="kv">
+  <div><dt>Strategy</dt><dd>{% if r.strategy == "round_robin" %}Round robin{% else if r.strategy == "weighted" %}Weighted{% else if r.strategy == "quota" %}Quota{% else if r.strategy == "adaptive" %}Adaptive{% else %}Priority{% endif %}</dd></div>
+  <div><dt>Session affinity</dt><dd>{% if r.session_affinity %}On{% else %}Off{% endif %}</dd></div>
+  <div><dt>Fallbacks</dt><dd>{% if r.fallbacks.is_empty() %}None{% else %}{{ r.fallbacks }}{% endif %}</dd></div>
+  <div><dt>Exact response cache</dt><dd>{% if r.cache.enabled %}On, {{ r.cache.ttl_secs }} seconds, {% if r.cache.scope.as_str() == "key" %}Virtual Key{% else if r.cache.scope.as_str() == "team" %}Team{% else %}Global{% endif %} scope{% else %}Off{% endif %}</dd></div>
+  <div><dt>Semantic cache</dt><dd>{% if r.cache.semantic.enabled %}On, {{ r.cache.semantic.embedding_model }}, threshold {{ r.cache.semantic.threshold }}, {{ r.cache.semantic.ttl_secs }} seconds, {% if r.cache.semantic.scope.as_str() == "key" %}Virtual Key{% else if r.cache.semantic.scope.as_str() == "team" %}Team{% else %}Global{% endif %} scope{% else %}Off{% endif %}</dd></div>
+  <div><dt>Body capture</dt><dd>{% if r.capture_bodies %}On{% else %}Off{% endif %}</dd></div>
+</dl>
+<h3>Deployments</h3>
+<ol>{% for d in r.deployments.iter() %}<li><a href="/admin/providers#p-{{ d.provider }}">{{ d.provider }}</a> / {{ d.model }}, weight {{ d.weight }}</li>{% endfor %}</ol>
+{% let pager = r.deployment_pager %}{% include "pager.html" %}
+{% endif %}
+{% if r.strategy == "adaptive" %}<div id="scores-{{ r.name }}" hx-get="/admin/routes/{{ r.name }}/scores" hx-trigger="load, every 5s" hx-swap="innerHTML"><a href="/admin/routes/{{ r.name }}/scores">View live adaptive scores</a></div>{% endif %}
 {% for reason in r.skips %}<p class="hint">{{ reason }}</p>{% endfor %}
 <form method="post" action="/admin/routes/{{ r.name }}" class="route-form" aria-label="Edit Route {{ r.name }}">
+  <input type="hidden" name="rev" value="{{ r.rev }}">
   <input type="hidden" name="deployment_offset" value="{{ r.deployment_offset }}">
   <input type="hidden" name="deployment_count" value="{{ r.deployment_count }}">
   <div class="row">
@@ -116,7 +135,7 @@
 </form>
 </section>
 {% endfor %}
-{% if !providers.is_empty() %}
+{% if !providers.is_empty() && !base.viewer %}
 <section class="panel" aria-labelledby="add-route-h">
 <h2 id="add-route-h">Add a Route</h2>
 <form method="post" action="/admin/routes" class="route-form">
@@ -157,7 +176,14 @@
       row.querySelector('[data-move="1"]').setAttribute('aria-label', `Move Deployment ${n} down`);
       row.querySelector('[data-remove]').setAttribute('aria-label', `Remove Deployment ${n}`);
     });
-    const weights = () => rows.querySelectorAll('[data-weight]').forEach(w => { w.hidden = strategy.value !== 'weighted' && strategy.value !== 'adaptive' && affinity.value !== 'on'; });
+    // A hidden weight must not block Save: reset an invalid value and skip it.
+    const weights = () => rows.querySelectorAll('[data-weight]').forEach(w => {
+      w.hidden = strategy.value !== 'weighted' && strategy.value !== 'adaptive' && affinity.value !== 'on';
+      const input = w.querySelector('input');
+      input.readOnly = false;
+      if (w.hidden && !input.checkValidity()) { input.value = 1; }
+      input.readOnly = w.hidden;
+    });
     const wire = row => {
       row.querySelector('[data-tools]').hidden = false;
       row.querySelector('[data-remove]').addEventListener('click', () => { row.remove(); number(); add.focus(); });

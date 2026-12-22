@@ -28,7 +28,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/admin/search/provider-types", get(search_provider_types))
         .route("/admin/provider-form", get(provider_form))
         .route("/admin/routes", get(routes).post(create_route))
-        .route("/admin/routes/try", post(try_model))
+        .route("/admin/route-try", post(try_model))
         .route("/admin/routes/{name}", post(update_route))
         .route("/admin/routes/{name}/delete", post(delete_route))
         .route("/admin/routes/{name}/scores", get(adaptive_scores))
@@ -37,6 +37,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/admin/settings/password", post(change_password))
         .route("/admin/settings/mode", post(save_mode))
         .route("/admin/settings/alerts", post(save_alert))
+        .route("/admin/settings/alerts/thresholds", post(save_thresholds))
         .route("/admin/settings/alerts/{id}/test", post(test_alert))
         .route("/admin/settings/alerts/{id}/delete", post(delete_alert))
         .route("/admin/settings/observability", post(save_observability))
@@ -87,8 +88,33 @@ async fn save_observability(
         body_cap: f.body_cap,
         retention_days: f.retention_days,
     };
+    if (s.enabled || !s.endpoint.is_empty())
+        && !reqwest::Url::parse(&s.endpoint).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+    {
+        return field_error(
+            "endpoint",
+            "Use an HTTP or HTTPS collector URL without credentials.",
+        );
+    }
     if let Err(e) = crate::observability::save(&st.db, &st.secret_key, &s).await {
-        return form_error(e);
+        let message = e.to_string();
+        if !message.to_ascii_lowercase().contains("header") {
+            return form_error(message);
+        }
+        // Parser messages from the HTTP library are not for the page.
+        return field_error(
+            "headers",
+            if message.ends_with('.') {
+                message.as_str()
+            } else {
+                "Use one Header: value per line."
+            },
+        );
     }
     st.observability.configure(s);
     saved(
@@ -106,14 +132,20 @@ async fn route_capture(
     Path(name): Path<String>,
     Form(f): Form<CaptureForm>,
 ) -> Response {
-    tryr!(
+    let done = tryr!(
         sqlx::query("UPDATE routes SET capture_bodies=? WHERE name=?")
             .bind(f.enabled.is_some())
-            .bind(name)
+            .bind(&name)
             .execute(&st.db)
             .await
     );
-    saved("/admin/routes", "Body capture setting saved.")
+    if done.rows_affected() == 0 {
+        return form_error("This Route was renamed or deleted. Reload the page and try again.");
+    }
+    saved(
+        &format!("/admin/routes#r-{name}"),
+        &format!("Body capture setting of Route {name} saved."),
+    )
 }
 async fn key_capture(
     _: Admin,
@@ -128,47 +160,99 @@ async fn key_capture(
             .execute(&st.db)
             .await
     );
-    saved("/admin/keys", "Body capture setting saved.")
+    saved(&format!("/admin/keys#k{id}"), "Body capture setting saved.")
 }
+const WEBHOOK_GONE: &str = "This webhook was deleted. Reload the page and try again.";
+
 async fn save_alert(_: Admin, State(st): State<AppState>, Form(f): Form<AlertForm>) -> Response {
     let _guard = st.settings_write.lock().await;
     if let Some(value) = &f.thresholds
         && let Err(e) = crate::alerts::parse_thresholds(value)
     {
-        return form_error(e);
+        return field_error("thresholds", e);
     }
-    if let Err(e) = crate::alerts::save(&st, f.id, &f.url, &f.format, f.enabled.is_some()).await {
-        return form_error(e);
-    }
+    let (id, host) =
+        match crate::alerts::save(&st, f.id, &f.url, &f.format, f.enabled.is_some()).await {
+            Ok(saved) => saved,
+            Err(e) if e.to_string().contains("URL") => return field_error("url", e),
+            Err(e) => return form_error(e),
+        };
     if let Some(value) = f.thresholds {
         tryr!(store::put(&st.db, "alert_thresholds", &value).await);
     }
-    saved("/admin/settings#alerts", "Alert settings saved.")
+    saved(
+        &format!("/admin/settings#hook-{id}"),
+        &format!(
+            "Webhook {host} {}.",
+            if f.id.is_some() { "saved" } else { "added" }
+        ),
+    )
+}
+#[derive(Deserialize)]
+struct ThresholdForm {
+    thresholds: String,
+}
+/// The thresholds are one setting that all webhooks share.
+async fn save_thresholds(
+    _: Admin,
+    State(st): State<AppState>,
+    Form(f): Form<ThresholdForm>,
+) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(e) = crate::alerts::parse_thresholds(&f.thresholds) {
+        return field_error("thresholds", e);
+    }
+    tryr!(store::put(&st.db, "alert_thresholds", &f.thresholds).await);
+    saved(
+        "/admin/settings#alerts",
+        "Alert thresholds saved for all webhooks.",
+    )
 }
 async fn test_alert(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+    let hook: Option<(String, bool)> = tryr!(
+        sqlx::query_as("SELECT host,enabled FROM alert_webhooks WHERE id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await
+    );
+    let host = match hook {
+        None => return form_error(WEBHOOK_GONE),
+        Some((_, false)) => {
+            return form_error("Enable this webhook and save it before you send a test.");
+        }
+        Some((host, true)) => host,
+    };
     crate::alerts::emit_to(
         &st,
         crate::alerts::Event::new("test", "operator", "Tokomotive test alert"),
         Some(id),
     );
     saved(
-        "/admin/settings#alerts",
-        "Test alert queued. Reload to see the delivery status.",
+        &format!("/admin/settings#hook-{id}"),
+        &format!("Test alert queued for {host}. Reload to see the delivery status."),
     )
 }
 async fn delete_alert(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    tryr!(
-        sqlx::query("DELETE FROM alert_webhooks WHERE id=?")
+    let host: Option<String> = tryr!(
+        sqlx::query_scalar("DELETE FROM alert_webhooks WHERE id=? RETURNING host")
             .bind(id)
-            .execute(&st.db)
+            .fetch_optional(&st.db)
             .await
     );
-    saved("/admin/settings#alerts", "Webhook deleted.")
+    match host {
+        Some(host) => saved(
+            "/admin/settings#alerts",
+            &format!("Webhook {host} deleted."),
+        ),
+        None => form_error(WEBHOOK_GONE),
+    }
 }
 
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsPage {
+    local_login: bool,
+    sso: bool,
     exporters: Vec<crate::exporters::Exporter>,
     route_choices: Option<Vec<db::ControlChoice>>,
     egress_label: String,
@@ -188,11 +272,13 @@ struct SettingsPage {
     markup: f64,
     metrics_set: bool,
 }
-async fn settings_page(_: Admin, State(st): State<AppState>) -> Response {
+async fn settings_page(admin: Admin, State(st): State<AppState>) -> Response {
     let settings = st.settings();
     let mut exporters = tryr!(crate::exporters::list(&st.db).await);
     exporters.push(crate::exporters::Exporter::blank());
     render(SettingsPage {
+        local_login: tryr!(accounts::local_login(&st, admin.0.id).await).unwrap_or(false),
+        sso: tryr!(super::oidc::label(&st).await).is_some(),
         exporters,
         route_choices: tryr!(db::small_choices(&st.db, "routes").await),
         egress_label: st
@@ -360,6 +446,33 @@ impl SettingsPage {
     fn jitter(&self) -> &'static str {
         jitter_value(&self.settings.provider_defaults)
     }
+    fn delivered(&self, hook: &crate::alerts::Webhook) -> String {
+        hook.last_delivery_at
+            .and_then(super::views::stamp_opt)
+            .map(|s| format!(", {}", s.text))
+            .unwrap_or_default()
+    }
+}
+
+/// The form field that a [`ServerForm::parse`] message is about.
+fn server_field(message: &str) -> Option<&'static str> {
+    [
+        ("upstream timeout", "upstream_timeout_secs"),
+        ("reserved output tokens", "reserve_output_tokens"),
+        ("session days", "session_days"),
+        ("audio upload", "audio_upload_limit_mib"),
+        ("file upload", "file_upload_limit_mib"),
+        ("failure threshold", "failure_threshold"),
+        ("the cooldown", "cooldown_secs"),
+        ("maximum attempts", "max_attempts"),
+        ("quota threshold", "quota_exhausted_percent"),
+        ("affinity lifetime", "session_affinity_ttl_secs"),
+        ("affinity capacity", "session_affinity_capacity"),
+        ("Route for unknown model names", "unknown_model_route"),
+    ]
+    .into_iter()
+    .find(|(part, _)| message.contains(part))
+    .map(|(_, field)| field)
 }
 
 #[derive(Deserialize)]
@@ -517,7 +630,12 @@ async fn save_settings(
     cfg.server.file_upload_limit_mib = st.settings().file_upload_limit_mib;
     let (cfg, mut settings) = match f.parse(cfg, &st.settings().mode) {
         Ok(v) => v,
-        Err(e) => return form_error(e),
+        Err(e) => {
+            return match server_field(&e.to_string()) {
+                Some(field) => field_error(field, e),
+                None => form_error(e),
+            };
+        }
     };
     settings.cache = st.settings().cache.clone();
     settings.writer_timeout_secs = f
@@ -526,10 +644,11 @@ async fn save_settings(
     settings.ledger_spool_max_bytes = f
         .ledger_spool_max_bytes
         .unwrap_or(st.settings().ledger_spool_max_bytes);
-    if !(1..=3600).contains(&settings.writer_timeout_secs)
-        || !(1..=1_073_741_824).contains(&settings.ledger_spool_max_bytes)
-    {
-        return form_error("Use 1 to 3600 writer wait seconds and 1 to 1073741824 spool bytes.");
+    if !(1..=3600).contains(&settings.writer_timeout_secs) {
+        return field_error("writer_timeout_secs", "Use 1 to 3600 writer wait seconds.");
+    }
+    if !(1..=1_073_741_824).contains(&settings.ledger_spool_max_bytes) {
+        return field_error("ledger_spool_max_bytes", "Use 1 to 1073741824 spool bytes.");
     }
     if let Some(n) = f.cache_max_entries {
         settings.cache.max_entries = n;
@@ -542,9 +661,22 @@ async fn save_settings(
     }
     if let Some(n) = f.cache_hit_price_micros {
         if n < 0 {
-            return form_error("Cache hit Price must be 0 or more microdollars.");
+            return field_error(
+                "cache_hit_price_micros",
+                "Cache hit Price must be 0 or more microdollars.",
+            );
         }
         settings.cache.hit_price_micros = n;
+    }
+    // /metrics reads the token from an Authorization header and trims it.
+    let token = &f.metrics_token;
+    if f.clear_metrics_token.is_none()
+        && (token.trim() != token || !token.bytes().all(|b| (b' '..=b'~').contains(&b)))
+    {
+        return field_error(
+            "metrics_token",
+            "Use visible ASCII characters, without spaces at the start or end.",
+        );
     }
     let token = if f.clear_metrics_token.is_some() {
         None
@@ -569,8 +701,14 @@ async fn save_settings(
     );
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
-    tryr!(crate::cache::maintain(&st.db, &settings.cache).await);
-    saved("/admin/settings", "Settings saved.")
+    // The settings are committed. The periodic purge applies the limits later.
+    if let Err(e) = crate::cache::maintain(&st.db, &settings.cache).await {
+        tracing::warn!(error = %e, "cache maintenance deferred");
+    }
+    saved(
+        "/admin/settings#server",
+        "Server and router settings saved.",
+    )
 }
 
 #[derive(Deserialize)]
@@ -598,7 +736,7 @@ async fn save_mode(_: Admin, State(st): State<AppState>, Form(f): Form<ModeForm>
             .await
     );
     tryr!(st.reload_settings().await);
-    saved("/admin/settings", message)
+    saved("/admin/settings#mode", message)
 }
 
 #[derive(Deserialize)]
@@ -612,11 +750,17 @@ async fn change_password(
     Form(f): Form<PasswordForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    if !tryr!(accounts::local_login(&st, admin.0.id).await).unwrap_or(false) {
+        return field_error("current_password", accounts::NO_PASSWORD);
+    }
     if f.password.chars().count() < 8 {
-        return form_error("Use at least 8 characters for the new password.");
+        return field_error(
+            "password",
+            "Use at least 8 characters for the new password.",
+        );
     }
     if !store::verify_password(&f.current_password, &admin.0.password_hash) {
-        return form_error("Incorrect current password.");
+        return field_error("current_password", "Incorrect current password.");
     }
     let hash = tryr!(store::hash_password(&f.password));
     let mut tx = tryr!(db::begin_write(&st.db, "account_password").await);
@@ -634,6 +778,20 @@ async fn change_password(
     )
 }
 
+pub(super) const STALE_ROUTE: &str =
+    "This Route changed in another tab. Reload the page and try again.";
+
+/// A short digest of stored Route data, to refuse a save from a stale form.
+pub(super) fn rev(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(&hash.finalize()[..8])
+}
+
 #[derive(Template)]
 #[template(path = "routes.html")]
 struct RoutesPage {
@@ -643,6 +801,7 @@ struct RoutesPage {
     base: Base,
     routes: Vec<RouteView>,
     providers: Vec<String>,
+    search: String,
 }
 impl RoutesPage {
     fn default_semantic(&self) -> crate::semantic_cache::Policy {
@@ -667,6 +826,8 @@ struct RouteView {
     strategy: String,
     deployments: Vec<DeploymentCfg>,
     fallbacks: String,
+    rev: String,
+    rule_ids: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -718,6 +879,13 @@ async fn routes(
                 ..Default::default()
             }
         };
+        // Read the digest first: a later change makes the form stale.
+        let config: String = tryr!(
+            sqlx::query_scalar("SELECT config_json FROM routes WHERE name=?")
+                .bind(&r.name)
+                .fetch_one(&st.db)
+                .await
+        );
         let deployments:Vec<String>=tryr!(sqlx::query_scalar("SELECT j.value FROM routes r,json_each(r.config_json,'$.deployments') j WHERE r.name=? ORDER BY CAST(j.key AS INTEGER) LIMIT 51 OFFSET ?")
             .bind(&r.name).bind(deployment_q.offset()).fetch_all(&st.db).await);
         let mut deployment_pager =
@@ -814,6 +982,11 @@ async fn routes(
                 .into(),
             deployments,
             fallbacks: r.fallbacks.join(", "),
+            rev: rev(&[&config]),
+            rule_ids: tryr!(crate::route_rules::load(&st.db, &r.name).await)
+                .into_iter()
+                .map(|rule| (rule.id, rule.name))
+                .collect(),
         });
     }
     let providers = tryr!(db::search_names(&st.db, "providers", "").await)
@@ -821,12 +994,13 @@ async fn routes(
         .map(|p| p.name)
         .collect();
     render(RoutesPage {
-        key_choices: tryr!(sqlx::query_as("SELECT k.id,u.name || ' / ' || k.label FROM virtual_keys k JOIN users u ON u.id=k.user_id ORDER BY u.name,k.label,k.id LIMIT 200").fetch_all(&st.db).await),
+        key_choices: tryr!(sqlx::query_as("SELECT k.id,u.name || ' / ' || CASE k.label WHEN '' THEN k.prefix || '…' ELSE k.label || ' (' || k.prefix || '…)' END FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>?) AND u.disabled=0 ORDER BY u.name,k.label,k.id LIMIT 200").bind(db::now_s()).fetch_all(&st.db).await),
         provider_choices: tryr!(db::small_choices(&st.db, "providers").await),
         pager,
         base: Base::new(&st),
         routes,
         providers,
+        search: q.q.clone(),
     })
 }
 
@@ -919,6 +1093,25 @@ async fn try_model(_: Admin, State(st): State<AppState>, Form(f): Form<TryModelF
             Ok(id) => id,
             Err(_) => return bad("Choose a Virtual Key."),
         };
+        // The Proxy refuses these keys before it resolves the name.
+        let state: Option<(bool, bool)> = tryr!(
+            sqlx::query_as("SELECT k.revoked_at IS NOT NULL OR u.disabled!=0,IFNULL(k.expires_at<=?,0) FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.id=?")
+                .bind(db::now_s())
+                .bind(id)
+                .fetch_optional(&st.db)
+                .await
+        );
+        let refusal = match state {
+            Some((true, _)) => Some("401: invalid API key"),
+            Some((false, true)) => Some("401: Virtual Key expired"),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return render(ResolutionView {
+                steps: vec![],
+                result: refusal.into(),
+            });
+        }
         let row: Option<(Option<String>, Option<String>)> = tryr!(
             sqlx::query_as("SELECT allowed_models,allowed_providers FROM virtual_keys WHERE id=?")
                 .bind(id)
@@ -1061,6 +1254,7 @@ struct RouteForm {
     name: String,
     strategy: String,
     fallbacks: String,
+    rev: Option<String>,
     providers: Vec<String>,
     models: Vec<String>,
     weights: Vec<String>,
@@ -1090,6 +1284,7 @@ impl RouteForm {
                 "name" => f.name = value,
                 "strategy" => f.strategy = value,
                 "fallbacks" => f.fallbacks = value,
+                "rev" => f.rev = Some(value),
                 "deployment_provider" => f.providers.push(value),
                 "deployment_model" => f.models.push(value),
                 "deployment_weight" => f.weights.push(value),
@@ -1101,10 +1296,13 @@ impl RouteForm {
 
     /// Builds deployments from the rows. Blank rows are ignored.
     /// `Config::validate` checks providers and weights after this.
-    fn deployments(&self) -> Result<Vec<DeploymentCfg>, &'static str> {
+    fn deployments(&self) -> Result<Vec<DeploymentCfg>, (&'static str, &'static str)> {
         let rows = self.providers.len();
         if self.models.len() != rows || self.weights.len() != rows {
-            return Err("Each Deployment needs a Provider, a model and a weight. Reload the page.");
+            return Err((
+                "",
+                "Each Deployment needs a Provider, a model and a weight. Reload the page.",
+            ));
         }
         let mut out = Vec::new();
         for ((provider, model), weight) in
@@ -1115,14 +1313,17 @@ impl RouteForm {
                 continue;
             }
             if provider.is_empty() {
-                return Err("Choose a Provider for each Deployment.");
+                return Err((
+                    "deployment_provider",
+                    "Choose a Provider for each Deployment.",
+                ));
             }
             let weight = if weight.is_empty() {
                 1
             } else {
                 weight
                     .parse()
-                    .map_err(|_| "Weight must be a positive integer.")?
+                    .map_err(|_| ("deployment_weight", "Weight must be a positive integer."))?
             };
             out.push(DeploymentCfg {
                 provider: provider.into(),
@@ -1131,7 +1332,7 @@ impl RouteForm {
             });
         }
         if out.is_empty() && self.deployment_count.is_empty() {
-            return Err("Add at least one Deployment.");
+            return Err(("deployment_provider", "Add at least one Deployment."));
         }
         Ok(out)
     }
@@ -1153,19 +1354,40 @@ async fn update_route(
 }
 async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -> Response {
     let _guard = st.settings_write.lock().await;
+    // A stale form must not reach the splice of its Deployment page.
+    if let Some(name) = &old {
+        let config: Option<String> = tryr!(
+            sqlx::query_scalar("SELECT config_json FROM routes WHERE name=?")
+                .bind(name)
+                .fetch_optional(&st.db)
+                .await
+        );
+        let Some(config) = config else {
+            return form_error("Route not found.");
+        };
+        if f.rev.as_ref().is_some_and(|sent| sent != &rev(&[&config])) {
+            return form_error(STALE_ROUTE);
+        }
+    }
     let deployments = match f.deployments() {
         Ok(v) => v,
-        Err(e) => return form_error(e),
+        Err(("", e)) => return form_error(e),
+        Err((field, e)) => return field_error(field, e),
     };
     let strategy: Strategy = match serde_json::from_value(serde_json::Value::String(f.strategy)) {
         Ok(v) => v,
-        Err(_) => return form_error("Choose the strategy Priority, Round robin or Weighted."),
+        Err(_) => {
+            return field_error(
+                "strategy",
+                "Choose the strategy Priority, Round robin or Weighted.",
+            );
+        }
     };
     let added = old.is_none();
     let session_affinity = match f.session_affinity.as_deref() {
         Some("on") => true,
         Some("off") | None => false,
-        _ => return form_error("Choose Session affinity On or Off."),
+        _ => return field_error("session_affinity", "Choose Session affinity On or Off."),
     };
     let mut route = RouteCfg {
         cache: Default::default(),
@@ -1176,13 +1398,17 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         fallbacks: csv(&f.fallbacks),
     };
     let mut cfg = tryr!(runtime(&st).await);
+    // The Deployments before this save.
+    let mut stored = Vec::new();
     if let Some(name) = &old {
         let Some(original) = cfg.routes.iter().find(|r| &r.name == name) else {
             return form_error("Route not found.");
         };
         route.cache = original.cache.clone();
+        stored = original.deployments.clone();
         if name != &route.name && tryr!(crate::route_rules::referenced(&st.db, name).await) {
-            return form_error(
+            return field_error(
+                "name",
                 "A Route rule uses this Route. Remove that action before you rename it.",
             );
         }
@@ -1209,7 +1435,8 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
             route.deployments = all;
         }
         if name != &route.name && cfg.routes.iter().any(|r| r.fallbacks.contains(name)) {
-            return form_error(
+            return field_error(
+                "name",
                 "Another Route uses this Route as a Fallback. Remove that Fallback before you rename it.",
             );
         }
@@ -1219,35 +1446,50 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         route.cache.enabled = match v {
             "on" => true,
             "off" => false,
-            _ => return form_error("Choose Cache On or Off."),
+            _ => return field_error("cache_enabled", "Choose Cache On or Off."),
         };
     }
     if let Some(v) = f.cache_ttl_secs.as_deref() {
         route.cache.ttl_secs = match v.parse::<u64>() {
             Ok(n) if n > 0 => n,
-            _ => return form_error("Cache lifetime must be a whole number of seconds, 1 or more."),
+            _ => {
+                return field_error(
+                    "cache_ttl_secs",
+                    "Cache lifetime must be a whole number of seconds, 1 or more.",
+                );
+            }
         };
     }
     if let Some(v) = f.cache_scope {
         route.cache.scope = match serde_json::from_value(serde_json::Value::String(v)) {
             Ok(v) => v,
-            Err(_) => return form_error("Choose cache scope Key, Team or Global."),
+            Err(_) => return field_error("cache_scope", "Choose cache scope Key, Team or Global."),
         };
     }
     let mut semantic = tryr!(serde_json::to_value(&route.cache.semantic));
     for (field, value) in f.semantic {
+        let name = format!("semantic_{field}");
         semantic[&field] = match field.as_str() {
             "enabled" => match value.as_str() {
                 "on" => serde_json::Value::Bool(true),
                 "off" => serde_json::Value::Bool(false),
-                _ => return form_error("Choose Semantic cache On or Off."),
+                _ => return field_error(&name, "Choose Semantic cache On or Off."),
             },
             "embedding_model" | "scope" | "input" => {
                 serde_json::Value::String(value.trim().to_owned())
             }
-            _ => match serde_json::from_str::<serde_json::Value>(&value) {
+            "threshold" => match serde_json::from_str::<serde_json::Value>(&value) {
                 Ok(n) if n.is_number() => n,
-                _ => return form_error("Enter valid numbers for the semantic cache settings."),
+                _ => return field_error(&name, "Semantic similarity must be between 0 and 1."),
+            },
+            _ => match value.parse::<u64>() {
+                Ok(n) => n.into(),
+                _ => {
+                    return field_error(
+                        &name,
+                        "Use a whole number, 1 or more, for this semantic cache setting.",
+                    );
+                }
             },
         };
     }
@@ -1255,15 +1497,52 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         Ok(policy) => policy,
         Err(_) => {
             return form_error(
-                "Check the semantic cache settings. Use whole numbers for limits and lifetime.",
+                "Check the semantic cache settings. Choose a listed scope and text to embed.",
             );
         }
     };
+    if let Err((field, e)) = route.cache.semantic.check() {
+        return field_error(field, e);
+    }
+    if let Err(e) = crate::config::validate_name(&route.name) {
+        return field_error("name", e);
+    }
+    if cfg.routes.iter().any(|r| r.name == route.name) {
+        return field_error(
+            "name",
+            format!("A Route named {} already exists.", route.name),
+        );
+    }
+    if route.deployments.is_empty() {
+        return field_error("deployment_provider", "Add at least one Deployment.");
+    }
+    if let Err((field, e)) = route.check_deployments(&cfg.providers) {
+        return field_error(field, e);
+    }
+    // A paged editor can remove stored duplicates one page at a time, so
+    // there it refuses only a duplicate that this save adds.
+    let count = |list: &[DeploymentCfg], d: &DeploymentCfg| {
+        list.iter()
+            .filter(|x| x.provider == d.provider && x.model == d.model)
+            .count()
+    };
+    if let Some(d) = route.deployments.iter().find(|d| {
+        let n = count(&route.deployments, d);
+        n > 1 && (stored.len() <= 50 || n > count(&stored, d))
+    }) {
+        return field_error(
+            "deployment_model",
+            format!(
+                "{} / {} is in the list twice. Keep one row and set its weight.",
+                d.provider, d.model
+            ),
+        );
+    }
     cfg.routes.push(route.clone());
     if let Some(original_name) = &old {
         let rules = tryr!(crate::route_rules::load(&st.db, original_name).await);
         if let Err(e) = crate::route_rules::validate_deployments(&rules, &route.deployments) {
-            return form_error(e);
+            return field_error("deployment_provider", e);
         }
     }
     if let Err(e) = cfg.validate() {
@@ -1273,14 +1552,23 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
     let catalog = st.catalog();
     for name in &route.fallbacks {
         if name == &route.name {
-            return form_error(format!(
-                "Route {name} cannot be its own Fallback. Name another Route or a Model."
-            ));
+            return field_error(
+                "fallbacks",
+                format!("Route {name} cannot be its own Fallback. Name another Route or a Model."),
+            );
         }
-        if !cfg.routes.iter().any(|r| &r.name == name) && catalog.resolve(name).is_none() {
-            return form_error(format!(
-                "Unknown Fallback: {name}. Use the name of another Route or of a Model on the Models page."
-            ));
+        // Exact names only: `Catalog::resolve` also matches dated prefixes.
+        let model = catalog
+            .models
+            .iter()
+            .any(|m| &m.name == name || m.aliases.contains(name));
+        if !model && !cfg.routes.iter().any(|r| &r.name == name) {
+            return field_error(
+                "fallbacks",
+                format!(
+                    "Unknown Fallback: {name}. Use the name of another Route or of a Model on the Models page."
+                ),
+            );
         }
     }
     let mut tx = tryr!(db::begin_write(&st.db, "route_settings").await);
@@ -1303,14 +1591,20 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
     if let Err(e) = written {
         let e = anyhow::Error::from(e);
         if is_unique_violation(&e) {
-            return form_error(format!("A Route named {} already exists.", route.name));
+            return field_error(
+                "name",
+                format!("A Route named {} already exists.", route.name),
+            );
         }
         return internal(e);
     }
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
     let verb = if added { "added" } else { "saved" };
-    saved("/admin/routes", &format!("Route {} {verb}.", route.name))
+    saved(
+        &format!("/admin/routes#r-{}", route.name),
+        &format!("Route {} {verb}.", route.name),
+    )
 }
 async fn delete_route(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let _guard = st.settings_write.lock().await;
@@ -1417,6 +1711,12 @@ struct ProviderView {
     project_id: String,
     region: String,
     key_pager: Pager,
+    /// Entries of the whole Key Pool, not of this page.
+    key_count: usize,
+    /// A key is an env: or secret-store reference: some actions are Owner only.
+    reference_backed: bool,
+    /// The local server preset: an empty Key Pool is intended.
+    local: bool,
     name: String,
     kind: String,
     base_url: String,
@@ -1507,6 +1807,9 @@ struct KeyView {
     label: String,
     /// For `env:NAME`: whether the variable is set and not empty.
     env_set: Option<bool>,
+    reference: bool,
+    /// Identifies the stored entry, so that a stale page cannot delete another.
+    fingerprint: String,
 }
 /// The state of a subscription or usage login.
 struct StatusView {
@@ -1520,6 +1823,8 @@ struct StatusView {
     last_refresh_error: Option<String>,
     refresh_in_doubt: bool,
     refreshable: bool,
+    service_account: bool,
+    device: bool,
 }
 struct UsageView {
     label: String,
@@ -1560,6 +1865,8 @@ fn key_view(st: &AppState, provider: &str, stored: &str, index: i64) -> anyhow::
             index,
             label: stored.into(),
             env_set: None,
+            reference: true,
+            fingerprint: crate::quota::key_id(stored),
         });
     }
     Ok(match stored.strip_prefix("env:") {
@@ -1568,6 +1875,8 @@ fn key_view(st: &AppState, provider: &str, stored: &str, index: i64) -> anyhow::
             index,
             label: stored.into(),
             env_set: Some(env_value(env).is_some()),
+            reference: true,
+            fingerprint: crate::quota::key_id(stored),
         },
         None => {
             let plain = st.secret_key.decrypt(stored)?;
@@ -1576,6 +1885,8 @@ fn key_view(st: &AppState, provider: &str, stored: &str, index: i64) -> anyhow::
                 index,
                 label: last4(&plain),
                 env_set: None,
+                reference: false,
+                fingerprint: crate::quota::key_id(stored),
             }
         }
     })
@@ -1651,6 +1962,8 @@ fn status_view(status: crate::oauth::Status) -> StatusView {
         last_refresh_error: status.last_refresh_error,
         refresh_in_doubt: status.refresh_in_doubt,
         refreshable: status.next_refresh_at.is_some(),
+        service_account: status.service_account,
+        device: status.device,
     }
 }
 
@@ -1776,7 +2089,20 @@ async fn providers(
     OriginalUri(uri): OriginalUri,
     Query(query): Query<ProvidersQ>,
 ) -> Response {
-    let q = query.page;
+    let mut q = query.page;
+    // Show the page that holds a new Provider, so that its card can take focus.
+    if let Some(name) = &query.added
+        && q.page.is_none()
+        && q.q.is_empty()
+    {
+        let before: i64 = tryr!(
+            sqlx::query_scalar("SELECT COUNT(*) FROM providers WHERE name<?")
+                .bind(name)
+                .fetch_one(&st.db)
+                .await
+        );
+        q.page = Some(before / q.limit() + 1);
+    }
     let pool_q = PageQuery {
         page: query.pool_page,
         limit: Some(50),
@@ -1784,7 +2110,7 @@ async fn providers(
     };
     let mut providers = Vec::new();
     let records = tryr!(
-        sqlx::query("SELECT name,kind,auth,base_url,include_usage,key_header,key_strategy,default_model,priority,bedrock_credentials IS NOT NULL AS aws_saved,project_id,region,proxy_mode,limits_json FROM providers WHERE instr(lower(name),lower(?)) > 0 ORDER BY name LIMIT ? OFFSET ?")
+        sqlx::query("SELECT name,kind,auth,base_url,include_usage,key_header,key_strategy,default_model,priority,bedrock_credentials IS NOT NULL AS aws_saved,project_id,region,proxy_mode,limits_json,keys_json,preset FROM providers WHERE instr(lower(name),lower(?)) > 0 ORDER BY name LIMIT ? OFFSET ?")
             .bind(&q.q).bind(q.limit()+1).bind(q.offset())
             .fetch_all(&st.db)
             .await
@@ -1853,17 +2179,17 @@ async fn providers(
         } else {
             None
         };
-        let plan = if matches!(
+        let (plan, fresh) = if matches!(
             auth,
             crate::provider::ProviderAuth::Chatgpt
                 | crate::provider::ProviderAuth::Codex
                 | crate::provider::ProviderAuth::GithubCopilot
         ) {
-            st.oauth.usage(&name).await
+            st.oauth.usage_observed(&name).await
         } else {
-            None
+            (None, false)
         };
-        if let Some(plan) = &plan {
+        if let Some(plan) = plan.as_ref().filter(|_| fresh) {
             tryr!(
                 crate::quota::save_plan(
                     &st.db,
@@ -1893,7 +2219,11 @@ async fn providers(
         } else {
             vec![]
         };
+        let stored: Vec<String> = tryr!(serde_json::from_str(row.get("keys_json")));
         providers.push(ProviderView {
+            key_count: stored.len(),
+            reference_backed: stored.iter().any(|k| crate::secrets::is_reference(k)),
+            local: row.get::<Option<String>, _>("preset").as_deref() == Some("local"),
             limits: tryr!(serde_json::from_str(row.get("limits_json"))),
             default_model: row
                 .get::<Option<String>, _>("default_model")
@@ -2050,8 +2380,8 @@ struct ProviderForm {
     base_url: String,
     #[serde(default)]
     api_key: String,
-    #[serde(default = "crate::provider::default_include_usage")]
-    include_usage: bool,
+    /// Absent on cards without the control: keep the saved value.
+    include_usage: Option<bool>,
     #[serde(default)]
     key_header: Option<crate::provider::KeyHeader>,
 }
@@ -2091,11 +2421,11 @@ async fn save_provider(
     use crate::provider::ProviderAuth;
     if !f.secret_reference.trim().is_empty() {
         if !f.api_key.trim().is_empty() {
-            return form_error("Choose a key or a secret reference, not both.");
+            return field_error("api_key", "Choose a key or a secret reference, not both.");
         }
         f.api_key = f.secret_reference.trim().into();
         if !crate::secrets::is_secret_ref(&f.api_key) {
-            return form_error("Choose a secret reference.");
+            return field_error("secret_reference", "Choose a secret reference.");
         }
     }
     if account.role != "owner" && crate::secrets::is_reference(f.api_key.trim()) {
@@ -2108,11 +2438,11 @@ async fn save_provider(
     f.base_url = f.base_url.trim().trim_end_matches('/').into();
     if f.auth == ProviderAuth::GoogleVertex {
         if let Err(e) = crate::vertex::validate_project(&f.project_id) {
-            return form_error(e);
+            return field_error("project_id", e);
         }
         f.base_url = match crate::vertex::base_url(&f.region) {
             Ok(v) => v,
-            Err(e) => return form_error(e),
+            Err(e) => return field_error("region", e),
         };
     }
     // A Subscription Provider has one fixed address and API format. Accept
@@ -2147,10 +2477,20 @@ async fn save_provider(
         );
         if let Some((raw, base, kind, header, auth)) = previous {
             let keys: Vec<String> = tryr!(serde_json::from_str(&raw));
+            // Compare effective headers: NULL means the default of the format.
+            let old_kind: ProviderKind = tryr!(serde_json::from_str(&kind));
+            let old_header = header.unwrap_or_else(|| {
+                crate::provider::KeyHeader::for_kind(old_kind)
+                    .as_str()
+                    .into()
+            });
+            let new_header = f
+                .key_header
+                .unwrap_or_else(|| crate::provider::KeyHeader::for_kind(f.kind));
             if keys.iter().any(|k| crate::secrets::is_reference(k))
                 && (base != f.base_url
-                    || kind != tryr!(serde_json::to_string(&f.kind))
-                    || header.as_deref() != f.key_header.map(|h| h.as_str())
+                    || old_kind != f.kind
+                    || old_header != new_header.as_str()
                     || auth != f.auth.as_str())
             {
                 return page_error(
@@ -2160,14 +2500,29 @@ async fn save_provider(
             }
         }
     }
+    if let Some(name) = &old {
+        let kind: Option<String> = tryr!(
+            sqlx::query_scalar("SELECT kind FROM providers WHERE name=?")
+                .bind(name)
+                .fetch_optional(&st.db)
+                .await
+        );
+        let bedrock = tryr!(serde_json::to_string(&ProviderKind::Bedrock));
+        if kind.is_some_and(|kind| (kind == bedrock) != (f.kind == ProviderKind::Bedrock)) {
+            return field_error(
+                "kind",
+                "An existing Provider cannot change to or from AWS Bedrock. Add a new Provider.",
+            );
+        }
+    }
     let added = old.is_none();
     let aws_credentials = if f.kind == ProviderKind::Bedrock {
         if f.auth != ProviderAuth::ApiKey || !f.api_key.is_empty() {
-            return form_error("Native Bedrock uses AWS credentials only.");
+            return field_error("api_key", "Native Bedrock uses AWS credentials only.");
         }
         let host = match crate::sigv4::host(&f.aws_region) {
             Ok(h) => h,
-            Err(e) => return form_error(e),
+            Err(e) => return field_error("aws_region", e),
         };
         f.base_url = format!("https://{host}");
         let existing = if let Some(name) = &old {
@@ -2207,7 +2562,12 @@ async fn save_provider(
                 .flatten()
                 .any(|s| s.len() > 16384 || s.chars().any(char::is_control))
         {
-            return form_error("Enter valid AWS access and secret keys.");
+            let field = if access.is_empty() {
+                "aws_access_key"
+            } else {
+                "aws_secret_key"
+            };
+            return field_error(field, "Enter valid AWS access and secret keys.");
         }
         Some(tryr!(st.secret_key.encrypt(&tryr!(serde_json::to_string(
             &crate::sigv4::Credentials::new(&access, &secret, token)
@@ -2219,6 +2579,9 @@ async fn save_provider(
     let previous = old
         .as_ref()
         .and_then(|name| cfg.providers.iter().find(|p| &p.name == name));
+    let include_usage = f.include_usage.unwrap_or_else(|| {
+        previous.map_or_else(crate::provider::default_include_usage, |p| p.include_usage)
+    });
     let default_model = f
         .default_model
         .as_deref()
@@ -2234,7 +2597,8 @@ async fn save_provider(
         .as_ref()
         .is_some_and(|s| s.len() > 200 || s.chars().any(char::is_control))
     {
-        return form_error(
+        return field_error(
+            "default_model",
             "Default model must have at most 200 characters and no control characters.",
         );
     }
@@ -2242,7 +2606,12 @@ async fn save_provider(
         Some("") => None,
         Some(n) => Some(match n.parse::<i16>() {
             Ok(n) => n,
-            Err(_) => return form_error("Priority must be a whole number from -32768 to 32767."),
+            Err(_) => {
+                return field_error(
+                    "priority",
+                    "Priority must be a whole number from -32768 to 32767.",
+                );
+            }
         }),
         None => previous.and_then(|p| p.priority),
     };
@@ -2270,16 +2639,30 @@ async fn save_provider(
         base_url: f.base_url.clone(),
         project_id: f.project_id.clone(),
         region: f.region.clone(),
-        include_usage: f.include_usage,
+        include_usage,
         key_header: f.key_header,
         api_key: None,
         api_key_env: None,
         api_keys: vec![],
         api_keys_env: vec![],
     });
+    if let Err(e) = crate::config::validate_name(&f.name) {
+        return field_error("name", e);
+    }
+    if cfg.providers.iter().filter(|p| p.name == f.name).count() > 1 {
+        return field_error(
+            "name",
+            format!("A Provider named {} already exists.", f.name),
+        );
+    }
     // Renaming a used provider requires updating its routes first.
     if let Err(e) = cfg.validate() {
-        return form_error(e);
+        let message = e.to_string();
+        return if message.contains("base URL") {
+            field_error("base_url", message)
+        } else {
+            form_error(message)
+        };
     }
     if old.as_ref().is_some_and(|name| name != &f.name)
         && st
@@ -2288,7 +2671,10 @@ async fn save_provider(
             .iter()
             .any(|m| Some(&m.provider) == old.as_ref())
     {
-        return form_error("A Model uses this Provider. Change that Model first.");
+        return field_error(
+            "name",
+            "A Model uses this Provider. Change that Model first.",
+        );
     }
     let _oauth_guard = if let Some(name) = &old {
         Some(st.oauth.provider_write(name).await)
@@ -2321,11 +2707,11 @@ async fn save_provider(
     };
     if !f.api_key.trim().is_empty() {
         if f.auth != crate::provider::ProviderAuth::ApiKey {
-            return form_error("Subscription Providers do not use API keys.");
+            return field_error("api_key", "Subscription Providers do not use API keys.");
         }
         keys.push(match encode_key(&st, f.api_key.trim()) {
             Ok(v) => v,
-            Err(e) => return form_error(e),
+            Err(e) => return field_error("api_key", e),
         });
     }
     if f.kind == ProviderKind::Bedrock {
@@ -2339,7 +2725,7 @@ async fn save_provider(
             .bind(f.base_url.trim_end_matches('/'))
             .bind(tryr!(serde_json::to_string(&keys)))
             .bind(f.auth.as_str())
-            .bind(f.include_usage)
+            .bind(include_usage)
             .bind(f.key_header.map(|h| h.as_str()))
             .bind(&f.project_id)
             .bind(&f.region)
@@ -2353,7 +2739,7 @@ async fn save_provider(
             .bind(f.base_url.trim_end_matches('/'))
             .bind(tryr!(serde_json::to_string(&keys)))
             .bind(f.auth.as_str())
-            .bind(f.include_usage)
+            .bind(include_usage)
             .bind(f.key_header.map(|h| h.as_str()))
             .bind(&f.project_id)
             .bind(&f.region)
@@ -2363,7 +2749,10 @@ async fn save_provider(
     if let Err(e) = result {
         let e = anyhow::Error::from(e);
         if is_unique_violation(&e) {
-            return form_error(format!("A Provider named {} already exists.", f.name));
+            return field_error(
+                "name",
+                format!("A Provider named {} already exists.", f.name),
+            );
         }
         return internal(e);
     }
@@ -2399,18 +2788,24 @@ async fn save_provider(
             tryr!(recover_key(&st, &f.name, f.api_key.trim()).await);
         }
         if f.kind == ProviderKind::Bedrock
-            && (!f.aws_access_key.is_empty()
+            && (f.aws_clear_token
+                || !f.aws_access_key.is_empty()
                 || !f.aws_secret_key.is_empty()
                 || !f.aws_session_token.is_empty())
         {
             tryr!(crate::quota::recover_credentials(&st.db, &f.name, "default").await);
             crate::quota::emit_health_events(&st).await;
         }
-        return saved("/admin/providers", &format!("Provider {} saved.", f.name));
+        return saved(&card_path(&f.name), &format!("Provider {} saved.", f.name));
     }
     drop(_oauth_guard);
     drop(guard);
     after_add(st, f, hx).await
+}
+
+/// The card of a Provider on the Providers page.
+pub(super) fn card_path(name: &str) -> String {
+    format!("/admin/providers#p-{name}")
 }
 
 /// Saves the credentials of the guided form, then opens the new card or
@@ -2455,12 +2850,17 @@ async fn after_add(st: AppState, f: ProviderForm, hx: bool) -> Response {
                 .await
         );
         tryr!(st.reload_settings().await);
-        return form_error(format!("{message} The Provider was not added."));
+        let message = format!("{message} The Provider was not added.");
+        return if f.auth == ProviderAuth::GoogleVertex && !account.is_empty() {
+            field_error("service_account", message)
+        } else {
+            form_error(message)
+        };
     }
     let card = format!("/admin/providers?added={name}#p-{name}");
     let signin = f.then == "signin" && flow.is_some() && account.is_empty();
     if signin && hx {
-        let panel = super::oauth::start_panel(st, name.clone()).await;
+        let panel = super::oauth::start_panel(st, name.clone(), false).await;
         if panel.status() == StatusCode::OK {
             let body = tryr!(axum::body::to_bytes(panel.into_body(), 1 << 20).await);
             return render(AddedSignin {
@@ -2481,6 +2881,19 @@ async fn after_add(st: AppState, f: ProviderForm, hx: bool) -> Response {
         "signin" | "card" => saved(&card, &format!("Provider {name} added.")),
         _ => saved("/admin/providers", &format!("Provider {name} added.")),
     }
+}
+
+/// "Models a, b, c, d, e and 2 more", or nothing for an empty list.
+fn first_names(kind: &str, names: Vec<&str>) -> Option<String> {
+    const SHOWN: usize = 5;
+    if names.is_empty() {
+        return None;
+    }
+    let mut text = format!("{kind} {}", names[..names.len().min(SHOWN)].join(", "));
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    Some(text)
 }
 
 async fn delete_provider(
@@ -2506,13 +2919,29 @@ async fn delete_provider(
         }
     }
     let cfg = tryr!(runtime(&st).await);
-    if cfg
+    let catalog = st.catalog();
+    let routes = cfg
         .routes
         .iter()
-        .any(|r| r.deployments.iter().any(|d| d.provider == name))
-        || st.catalog().models.iter().any(|m| m.provider == name)
-    {
-        return form_error("A Route or a Model uses this Provider. Change them first.");
+        .filter(|r| r.deployments.iter().any(|d| d.provider == name))
+        .map(|r| r.name.as_str());
+    let models = catalog
+        .models
+        .iter()
+        .filter(|m| m.provider == name)
+        .map(|m| m.name.as_str());
+    let users: Vec<String> = [
+        first_names("Routes", routes.collect()),
+        first_names("Models", models.collect()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !users.is_empty() {
+        return form_error(format!(
+            "A Route or a Model uses this Provider ({}). Change them first.",
+            users.join("; ")
+        ));
     }
     let _oauth_guard = st.oauth.provider_write(&name).await;
     tryr!(
@@ -2540,11 +2969,11 @@ async fn add_key(
 ) -> Response {
     if !f.secret_reference.trim().is_empty() {
         if !f.api_key.trim().is_empty() {
-            return form_error("Choose a key or a secret reference, not both.");
+            return field_error("api_key", "Choose a key or a secret reference, not both.");
         }
         f.api_key = f.secret_reference.trim().into();
         if !crate::secrets::is_secret_ref(&f.api_key) {
-            return form_error("Choose a secret reference.");
+            return field_error("secret_reference", "Choose a secret reference.");
         }
     }
     if account.role != "owner" && crate::secrets::is_reference(f.api_key.trim()) {
@@ -2554,11 +2983,11 @@ async fn add_key(
         );
     }
     if f.api_key.trim().is_empty() {
-        return form_error("Enter a Provider Key or env:NAME.");
+        return field_error("api_key", "Enter a Provider Key or env:NAME.");
     }
     let encoded = match encode_key(&st, f.api_key.trim()) {
         Ok(v) => v,
-        Err(e) => return form_error(e),
+        Err(e) => return field_error("api_key", e),
     };
     change_keys(st, name, None, Some(encoded), account.role == "owner").await
 }
@@ -2566,13 +2995,20 @@ async fn delete_key(
     Admin(account): Admin,
     State(st): State<AppState>,
     Path((name, index)): Path<(String, usize)>,
+    body: axum::body::Bytes,
 ) -> Response {
-    change_keys(st, name, Some(index), None, account.role == "owner").await
+    // Optional: old scripted requests send no body.
+    let fingerprint = serde_urlencoded::from_bytes::<Vec<(String, String)>>(&body)
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|(k, v)| (k == "fingerprint").then_some(v));
+    let remove = Some((index, fingerprint));
+    change_keys(st, name, remove, None, account.role == "owner").await
 }
 async fn change_keys(
     st: AppState,
     name: String,
-    remove: Option<usize>,
+    remove: Option<(usize, Option<String>)>,
     add: Option<String>,
     owner: bool,
 ) -> Response {
@@ -2596,9 +3032,15 @@ async fn change_keys(
         return form_error("Provider not found.");
     };
     let mut keys: Vec<String> = tryr!(serde_json::from_str(&raw));
-    if let Some(i) = remove {
+    let removed = remove.is_some();
+    if let Some((i, fingerprint)) = remove {
         if i >= keys.len() {
             return form_error("Key not found. Reload the page.");
+        }
+        if fingerprint.is_some_and(|f| f != crate::quota::key_id(&keys[i])) {
+            return form_error(
+                "The Key Pool changed since this page loaded. Reload the page and try again.",
+            );
         }
         if !owner && crate::secrets::is_reference(&keys[i]) {
             return page_error(
@@ -2608,6 +3050,18 @@ async fn change_keys(
         }
         keys.remove(i);
     }
+    if let Some(key) = &add {
+        keys.push(key.clone());
+    }
+    tryr!(
+        sqlx::query("UPDATE providers SET keys_json=? WHERE name=?")
+            .bind(tryr!(serde_json::to_string(&keys)))
+            .bind(&name)
+            .execute(&st.db)
+            .await
+    );
+    tryr!(st.reload_settings().await);
+    // After the reload: a secret-store reference has a value only now.
     let recovery = add
         .as_ref()
         .map(|key| {
@@ -2621,26 +3075,15 @@ async fn change_keys(
         })
         .transpose();
     let recovery = tryr!(recovery).flatten();
-    if let Some(key) = add {
-        keys.push(key);
-    }
-    tryr!(
-        sqlx::query("UPDATE providers SET keys_json=? WHERE name=?")
-            .bind(tryr!(serde_json::to_string(&keys)))
-            .bind(&name)
-            .execute(&st.db)
-            .await
-    );
-    tryr!(st.reload_settings().await);
     if let Some(key) = recovery {
         tryr!(recover_key(&st, &name, &key).await);
     }
-    let message = if remove.is_some() {
-        "Provider Key removed."
+    let message = if removed {
+        format!("Provider Key removed from {name}.")
     } else {
-        "Provider Key added."
+        format!("Provider Key added to {name}.")
     };
-    saved("/admin/providers", message)
+    saved(&card_path(&name), &message)
 }
 
 async fn recover_key(st: &AppState, name: &str, key: &str) -> anyhow::Result<()> {
@@ -2669,15 +3112,21 @@ async fn key_strategy(
 ) -> Response {
     let _guard = st.settings_write.lock().await;
     let strategy = tryr!(serde_json::to_value(f.strategy));
-    tryr!(
+    let written = tryr!(
         sqlx::query("UPDATE providers SET key_strategy=? WHERE name=?")
             .bind(strategy.as_str())
-            .bind(name)
+            .bind(&name)
             .execute(&st.db)
             .await
     );
+    if written.rows_affected() == 0 {
+        return form_error("Provider not found. Reload the page.");
+    }
     tryr!(st.reload_settings().await);
-    saved("/admin/providers", "Key Pool strategy saved.")
+    saved(
+        &card_path(&name),
+        &format!("Key Pool strategy of {name} saved."),
+    )
 }
 async fn reenable_account(
     _: Admin,
@@ -2703,8 +3152,8 @@ async fn reenable_account(
         .expect("circuits")
         .retain(|(provider, _), _| provider != &name);
     saved(
-        "/admin/providers",
-        "Account re-enabled. The next request tests access.",
+        &card_path(&name),
+        &format!("Account of {name} re-enabled. The next request tests access."),
     )
 }
 
@@ -2727,16 +3176,16 @@ async fn save_global_egress(
             .map(|v| st.secret_key.decrypt(&v))
             .transpose(),
         "custom" => Ok(Some(f.proxy_url)),
-        _ => return form_error("Choose None or Custom proxy."),
+        _ => return field_error("mode", "Choose None or Custom proxy."),
     };
     let proxy = tryr!(proxy);
     if f.mode == "custom" && proxy.is_none() {
-        return form_error("Enter a proxy URL.");
+        return field_error("proxy_url", "Enter a proxy URL.");
     }
     if let Some(value) = &proxy
         && let Err(e) = crate::egress::ProxyUrl::parse(value)
     {
-        return form_error(e);
+        return field_error("proxy_url", e);
     }
     let policy = match crate::egress::Policy::prepare(
         &st.db,
@@ -2769,6 +3218,7 @@ async fn save_global_egress(
     st.egress.replace(policy);
     st.set_router_table((*st.router_table()).clone());
     tryr!(st.refresh_secrets(true).await);
+    tryr!(st.refresh_resolution_index().await);
     saved("/admin/settings#egress", "Global egress proxy saved.")
 }
 
@@ -2794,15 +3244,15 @@ async fn save_provider_egress(
             tryr!(old.map(|v| st.secret_key.decrypt(&v)).transpose())
         }
         "custom" => Some(f.proxy_url),
-        _ => return form_error("Choose Use global, None or Custom proxy."),
+        _ => return field_error("mode", "Choose Use global, None or Custom proxy."),
     };
     if f.mode == "custom" && proxy.is_none() {
-        return form_error("Enter a proxy URL.");
+        return field_error("proxy_url", "Enter a proxy URL.");
     }
     if let Some(value) = &proxy
         && let Err(e) = crate::egress::ProxyUrl::parse(value)
     {
-        return form_error(e);
+        return field_error("proxy_url", e);
     }
     let policy = match crate::egress::Policy::prepare(
         &st.db,
@@ -2814,7 +3264,7 @@ async fn save_provider_egress(
     .await
     {
         Ok(policy) => policy,
-        Err(e) => return form_error(e),
+        Err(e) => return field_error("proxy_url", e),
     };
     let secret = tryr!(proxy.map(|v| st.secret_key.encrypt(&v)).transpose());
     tryr!(
@@ -2828,7 +3278,8 @@ async fn save_provider_egress(
     st.egress.replace(policy);
     st.set_router_table((*st.router_table()).clone());
     tryr!(st.refresh_secrets(true).await);
-    saved("/admin/providers", "Provider egress proxy saved.")
+    tryr!(st.refresh_resolution_index().await);
+    saved(&card_path(&name), &format!("Egress proxy of {name} saved."))
 }
 
 async fn test_provider(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
@@ -2847,16 +3298,27 @@ async fn test_provider(_: Admin, State(st): State<AppState>, Path(name): Path<St
             "Use Sign in for this Subscription Provider. API-key tests do not apply.",
         );
     }
-    let Some(key) = p.keys.first() else {
+    // Like inference, a Provider without any configured key sends none.
+    let key = p.keys.first();
+    let configured: i64 = tryr!(
+        sqlx::query_scalar("SELECT json_array_length(keys_json) FROM providers WHERE name=?")
+            .bind(&name)
+            .fetch_one(&st.db)
+            .await
+    );
+    if key.is_none() && configured > 0 {
         return form_error(
-            "This Provider has no Provider Key. Add a key, or set its environment variable, and test again.",
+            "No Provider Key is available. Set its environment variable or check the Secret store, and test again.",
         );
-    };
+    }
     let Ok(http) = st.snapshot_http(p).await else {
         return form_error("Provider egress policy unavailable.");
     };
     let req = http.get(url).timeout(std::time::Duration::from_secs(15));
-    let req = p.key_header.apply(req, key);
+    let req = match key {
+        Some(key) => p.key_header.apply(req, key),
+        None => req,
+    };
     let req = if p.kind == ProviderKind::Anthropic {
         req.header("anthropic-version", "2023-06-01")
     } else {
@@ -2879,7 +3341,7 @@ async fn test_provider(_: Admin, State(st): State<AppState>, Path(name): Path<St
                 "The egress proxy refused authentication. Check its credentials.".to_owned(),
             )
         }
-        Ok(r) => test_message(r.status().as_u16()),
+        Ok(r) => test_message(r.status().as_u16(), key.is_some()),
     };
     let via = st
         .egress
@@ -2905,8 +3367,16 @@ async fn test_provider(_: Admin, State(st): State<AppState>, Path(name): Path<St
 }
 
 /// A plain explanation of the status of the Provider's model list.
-fn test_message(code: u16) -> (&'static str, String) {
+fn test_message(code: u16, keyed: bool) -> (&'static str, String) {
     match code {
+        200..=299 if !keyed => (
+            "good",
+            format!("Connected. The Provider answered {code} without a Provider Key."),
+        ),
+        401 | 403 if !keyed => (
+            "bad",
+            format!("The Provider refused a request without a key ({code}). Add a Provider Key."),
+        ),
         200..=299 => (
             "good",
             format!("Connected. The Provider answered {code} and accepted the first Provider Key."),

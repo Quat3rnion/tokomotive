@@ -7,7 +7,14 @@
       row.querySelectorAll('[name]').forEach(field => { field.name = field.name.replace(/^rule\[[0-9]+\]/, `rule[${i}]`); });
       row.querySelectorAll('[data-rule-move]').forEach(button => { button.setAttribute('aria-label', `Move rule ${i + 1} ${button.dataset.ruleMove === '-1' ? 'up' : 'down'}`); });
     });
-    const wire = row => row.querySelectorAll('[data-rule-move]').forEach(button => {
+    // Show only the fields of the chosen Action; hidden ones are not sent.
+    const applyAction = select => select.closest('[data-action-fields]').querySelectorAll('[data-for]').forEach(label => {
+      label.hidden = label.dataset.for !== select.value;
+      label.querySelectorAll('input, select').forEach(field => { field.disabled = label.hidden; });
+    });
+    const actions = row => row.querySelectorAll('[data-action]').forEach(applyAction);
+    form.addEventListener('change', e => { if (e.target.matches('[data-action]')) { applyAction(e.target); } });
+    const wire = row => (actions(row), row.querySelectorAll('[data-rule-move]').forEach(button => {
       button.hidden = false;
       button.addEventListener('click', () => {
         const up = button.dataset.ruleMove === '-1';
@@ -16,7 +23,7 @@
         if (up) { other.before(row); } else { other.after(row); }
         number(); button.focus(); toko.say(up ? 'Moved up.' : 'Moved down.');
       });
-    });
+    }));
     rows.querySelectorAll(':scope > [data-rule]').forEach(wire);
     add.hidden = false;
     add.addEventListener('click', () => {
