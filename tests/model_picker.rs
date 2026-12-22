@@ -704,10 +704,11 @@ async fn usage_model_filter_limits_the_rows() {
         .unwrap();
     }
     let all = a.page("/admin/usage").await;
-    assert!(all.contains(">gpt-4o</th>") && all.contains(">o3-pro</th>"));
+    // Usage rows link to the Ledger.
+    assert!(all.contains(">gpt-4o</a></th>") && all.contains(">o3-pro</a></th>"));
     let one = a.page("/admin/usage?model=o3-pro").await;
-    assert!(one.contains(">o3-pro</th>"));
-    assert!(!one.contains(">gpt-4o</th>"));
+    assert!(one.contains(">o3-pro</a></th>"));
+    assert!(!one.contains(">gpt-4o</a></th>"));
     let none = a.page("/admin/usage?model=none-such").await;
     assert!(none.contains("No requests in this range."));
 }

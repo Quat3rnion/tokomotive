@@ -30,13 +30,25 @@ pub struct Webhook {
     pub format: String,
     pub enabled: bool,
     pub last_status: String,
+    pub last_delivery_at: Option<i64>,
+}
+impl Webhook {
+    /// Two webhooks can have the same host; the id and format tell them apart.
+    pub fn label(&self) -> String {
+        let format = match self.format.as_str() {
+            "discord" => "Discord",
+            "slack" => "Slack",
+            _ => "Generic JSON",
+        };
+        format!("{} (webhook {}, {format})", self.host, self.id)
+    }
 }
 pub async fn list(db: &db::Db) -> Result<Vec<Webhook>> {
-    Ok(
-        sqlx::query_as("SELECT id,host,format,enabled,last_status FROM alert_webhooks ORDER BY id")
-            .fetch_all(db)
-            .await?,
+    Ok(sqlx::query_as(
+        "SELECT id,host,format,enabled,last_status,last_delivery_at FROM alert_webhooks ORDER BY id",
     )
+    .fetch_all(db)
+    .await?)
 }
 pub async fn thresholds(db: &db::Db) -> Result<String> {
     Ok(settings::value(db, "alert_thresholds")
@@ -57,26 +69,32 @@ pub fn parse_thresholds(value: &str) -> Result<Vec<i64>> {
     values.dedup();
     Ok(values)
 }
+const GONE: &str = "This webhook was deleted. Reload the page and try again.";
+
+/// Add or change a webhook. Returns its id and host.
 pub async fn save(
     st: &AppState,
     id: Option<i64>,
     url: &str,
     format: &str,
     enabled: bool,
-) -> Result<()> {
+) -> Result<(i64, String)> {
     ensure!(
         matches!(format, "generic" | "discord" | "slack"),
         "Choose JSON, Discord or Slack."
     );
     if url.trim().is_empty() {
         let id = id.ok_or_else(|| anyhow::anyhow!("Enter a webhook URL."))?;
-        sqlx::query("UPDATE alert_webhooks SET format=?,enabled=? WHERE id=?")
-            .bind(format)
-            .bind(enabled)
-            .bind(id)
-            .execute(&st.db)
-            .await?;
-        return Ok(());
+        let host = sqlx::query_scalar(
+            "UPDATE alert_webhooks SET format=?,enabled=? WHERE id=? RETURNING host",
+        )
+        .bind(format)
+        .bind(enabled)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(GONE))?;
+        return Ok((id, host));
     }
     // Do not include the submitted URL in any parse error.
     let parsed = reqwest::Url::parse(url.trim())
@@ -91,15 +109,29 @@ pub async fn save(
     );
     let host = parsed.host_str().unwrap();
     let secret = st.secret_key.encrypt(parsed.as_str())?;
-    if let Some(id) = id {
-        sqlx::query("UPDATE alert_webhooks SET url=?,host=?,format=?,enabled=? WHERE id=?")
+    let id = if let Some(id) = id {
+        let old: String = sqlx::query_scalar("SELECT url FROM alert_webhooks WHERE id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!(GONE))?;
+        // A new destination has no delivery status yet.
+        let same = st
+            .secret_key
+            .decrypt(&old)
+            .is_ok_and(|old| old == parsed.as_str());
+        let done = sqlx::query("UPDATE alert_webhooks SET url=?,host=?,format=?,enabled=?,last_status=CASE WHEN ? THEN last_status ELSE 'Not sent' END,last_delivery_at=CASE WHEN ? THEN last_delivery_at END WHERE id=?")
             .bind(secret)
             .bind(host)
             .bind(format)
             .bind(enabled)
+            .bind(same)
+            .bind(same)
             .bind(id)
             .execute(&st.db)
             .await?;
+        ensure!(done.rows_affected() > 0, GONE);
+        id
     } else {
         sqlx::query("INSERT INTO alert_webhooks(url,host,format,enabled) VALUES(?,?,?,?)")
             .bind(secret)
@@ -107,9 +139,10 @@ pub async fn save(
             .bind(format)
             .bind(enabled)
             .execute(&st.db)
-            .await?;
-    }
-    Ok(())
+            .await?
+            .last_insert_rowid()
+    };
+    Ok((id, host.to_owned()))
 }
 
 fn payload(event: &Event, format: &str) -> Value {

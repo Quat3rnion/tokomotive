@@ -86,11 +86,12 @@ impl App {
     }
 }
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "users",
     "teams",
     "providers",
     "routes",
+    "keys",
     "models-dev-providers",
     "models-dev-models",
 ];

@@ -13,7 +13,7 @@
       <label class="choice"><input type="radio" name="mode" value="simple" {% if mode == "simple" %}checked{% endif %} aria-describedby="mode-simple-help"><span><b>Simple Mode</b><span id="mode-simple-help">Routes requests and records token metrics only. The dashboard hides money.</span></span></label>
     </fieldset>
     <label>Password <input type="password" name="password" minlength="8" autocomplete="new-password" required aria-describedby="password-help"></label>
-    <p class="hint" id="password-help" style="margin-top:calc(-1 * var(--sp-2))">Use at least 8 characters.</p>
+    <p class="hint" id="password-help">Use at least 8 characters.</p>
     <label>Confirm password <input type="password" name="password_confirm" minlength="8" autocomplete="new-password" required></label>
     <div class="form-error" role="alert" tabindex="-1"></div>
     <button>Set up and log in</button>

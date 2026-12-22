@@ -7,9 +7,10 @@
 //! use it.
 use super::*;
 use crate::guardrails::{
-    Action, DETECTORS, Direction, Engine, Kind, MAX_RULES, MAX_TEXT_LIMIT, Rule, RuleError,
-    RuleSet, compile_rule, valid_hook_url,
+    Action, DETECTORS, Direction, Engine, Kind, MAX_COMBINED_RULES, MAX_RULES, MAX_TEXT_LIMIT,
+    Rule, RuleError, RuleSet, compile_rule, valid_hook_url,
 };
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -24,6 +25,8 @@ pub(super) fn router() -> Router<AppState> {
 const EMPTY_ROWS: usize = 2;
 /// Rows that one form can send, empty rows included.
 const MAX_ROWS: usize = 2 * MAX_RULES;
+/// The answer to a form of a rule set that was deleted, renamed or replaced.
+const STALE: &str = "This rule set changed in another tab. Reload the page and try again.";
 
 #[derive(sqlx::FromRow)]
 struct Set {
@@ -33,6 +36,7 @@ struct Set {
     hook_url: String,
     fail_closed: bool,
     max_text_bytes: i64,
+    enabled: bool,
 }
 impl Set {
     fn config(&self) -> anyhow::Result<RuleSet> {
@@ -76,7 +80,7 @@ const DETECTOR_INFO: [Detector; 5] = [
     Detector {
         value: "secret",
         label: "Secret or API key",
-        about: "Finds OpenAI, Anthropic, AWS, GitHub, Slack and Google keys, private keys and JWTs.",
+        about: "Finds OpenAI, Anthropic, AWS, GitHub, Slack and Google keys, private key blocks and JWTs.",
     },
 ];
 
@@ -144,9 +148,17 @@ impl Row {
     }
     /// An untouched row: it is not a rule.
     fn is_empty(&self) -> bool {
-        [&self.name, &self.detector, &self.pattern, &self.words]
-            .iter()
-            .all(|v| v.trim().is_empty())
+        let blank = |v: &String| v.trim().is_empty();
+        // Only the field of the selected kind counts: the others are ignored.
+        blank(&self.name)
+            && match self.kind.as_str() {
+                "detector" => blank(&self.detector),
+                "regex" => blank(&self.pattern),
+                "keywords" => blank(&self.words),
+                _ => [&self.detector, &self.pattern, &self.words]
+                    .into_iter()
+                    .all(blank),
+            }
     }
     fn words(&self) -> Vec<String> {
         self.words
@@ -172,10 +184,16 @@ pub(super) struct Editor {
     id: Option<i64>,
     /// The saved name, for the heading.
     title: String,
+    /// The name that the posted form was rendered with.
+    expect: Option<String>,
     name: String,
     max_text_bytes: String,
     hook_url: String,
     fail_closed: bool,
+    enabled: bool,
+    /// The posted value. `None` when the form has no such field: a new set is
+    /// then enabled and a saved set keeps its value.
+    posted_enabled: Option<bool>,
     rows: Vec<Row>,
     /// The saved rules as JSON, for export. Empty for the add form.
     json: String,
@@ -193,12 +211,15 @@ impl Editor {
             key: "new".into(),
             id: None,
             title: String::new(),
+            expect: None,
             name: String::new(),
             max_text_bytes: crate::guardrails::RuleSet::default()
                 .max_text_bytes
                 .to_string(),
             hook_url: String::new(),
             fail_closed: false,
+            enabled: true,
+            posted_enabled: None,
             rows: (0..=EMPTY_ROWS).map(|i| Row::blank(i, i > 0)).collect(),
             json: String::new(),
             import: String::new(),
@@ -220,10 +241,13 @@ impl Editor {
             key: set.id.to_string(),
             id: Some(set.id),
             title: set.name.clone(),
+            expect: None,
             name: set.name.clone(),
             max_text_bytes: set.max_text_bytes.to_string(),
             hook_url: set.hook_url.clone(),
             fail_closed: set.fail_closed,
+            enabled: set.enabled,
+            posted_enabled: None,
             rows,
             json: serde_json::to_string_pretty(&rules).unwrap_or_else(|_| set.rules.clone()),
             import: String::new(),
@@ -231,6 +255,13 @@ impl Editor {
             bad: "",
             attached: vec![],
         }
+    }
+    /// The external moderation URL without path and query, which can hold
+    /// a credential.
+    fn hook_origin(&self) -> String {
+        reqwest::Url::parse(&self.hook_url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default()
     }
     /// The row template for the JS: placeholders for the form and row keys.
     fn template() -> (Self, Row) {
@@ -256,9 +287,15 @@ impl Editor {
                     Err(_) => return Err(form_error("Reload the page and try again.")),
                 },
                 "name" => ed.name = v,
+                "expect" => ed.expect = Some(v),
                 "max_text_bytes" => ed.max_text_bytes = v,
                 "hook_url" => ed.hook_url = v,
                 "fail_closed" => ed.fail_closed = true,
+                // A hidden "off" comes before the checkbox: the last one wins.
+                "enabled" => {
+                    ed.enabled = v != "off";
+                    ed.posted_enabled = Some(ed.enabled);
+                }
                 "rules" => ed.import = v,
                 _ => {
                     let Some((key, field)) = rule_key(&k) else {
@@ -413,14 +450,21 @@ fn row_rule(n: usize, row: &Row) -> Result<Rule, (&'static str, String)> {
 }
 
 /// Duplicate names and compile errors, with the same limits as the Proxy.
+/// `number` gives the rule number that the page shows for a rule index.
 /// Returns the index of the rule, the field and the end of the message.
-fn check_rules(rules: &[Rule]) -> Result<(), (usize, &'static str, String)> {
+fn check_rules(
+    rules: &[Rule],
+    number: impl Fn(usize) -> usize,
+) -> Result<(), (usize, &'static str, String)> {
     for (i, rule) in rules.iter().enumerate() {
         if let Some(j) = rules[..i].iter().position(|r| r.name == rule.name) {
             return Err((
                 i,
                 "name",
-                format!("Rule {} has the same name. Use a different name.", j + 1),
+                format!(
+                    "Rule {} has the same name. Use a different name.",
+                    number(j)
+                ),
             ));
         }
         let keywords = matches!(rule.kind, Kind::Keywords { .. });
@@ -492,7 +536,7 @@ fn validate(ed: &Editor) -> Result<RuleSet, Problem> {
             // Rule numbers count all rows, as the legends do.
             rules.push(row_rule(i + 1, &ed.rows[i]).map_err(|(f, m)| Problem::row(i, f, m))?);
         }
-        check_rules(&rules).map_err(|(r, f, m)| {
+        check_rules(&rules, |r| live[r] + 1).map_err(|(r, f, m)| {
             let i = live[r];
             Problem::row(i, f, format!("{}: {m}", label(i + 1, &rules[r].name)))
         })?;
@@ -510,7 +554,26 @@ fn validate(ed: &Editor) -> Result<RuleSet, Problem> {
                 format!("Use at most {MAX_RULES} rules in the JSON."),
             ));
         }
-        check_rules(&rules).map_err(|(r, _, m)| {
+        // The editor has one-line inputs and one keyword per line, and trims.
+        for (i, rule) in rules.iter().enumerate() {
+            let line_break = |v: &str| v.contains(['\n', '\r']);
+            let problem = match &rule.kind {
+                Kind::Regex { pattern } if line_break(pattern) => {
+                    "remove the line break from the regex pattern. Use \\n to match a line break."
+                }
+                Kind::Keywords { words, .. }
+                    if words.iter().any(|w| line_break(w) || w.trim() != w) =>
+                {
+                    "remove line breaks, and spaces at the start and end, from each keyword."
+                }
+                _ => continue,
+            };
+            return Err(Problem::top(
+                "rules",
+                format!("{} in the JSON: {problem}", label(i + 1, &rule.name)),
+            ));
+        }
+        check_rules(&rules, |r| r + 1).map_err(|(r, _, m)| {
             Problem::top(
                 "rules",
                 format!("{} in the JSON: {m}", label(r + 1, &rules[r].name)),
@@ -551,6 +614,8 @@ struct Attachment {
     id: i64,
     set_id: i64,
     target: String,
+    /// The page of the target.
+    href: String,
 }
 #[derive(Template)]
 #[template(path = "guardrails.html")]
@@ -563,7 +628,7 @@ struct Page {
     detectors: &'static [Detector],
     routes: Option<Vec<db::ControlChoice>>,
     teams: Option<Vec<db::ControlChoice>>,
-    keys: Vec<db::KeyRow>,
+    key_choices: Vec<(i64, String)>,
 }
 
 /// The page, with the typed values of a failed save in its form.
@@ -573,7 +638,7 @@ async fn render_page(st: &AppState, draft: Option<Editor>) -> Response {
             .fetch_all(&st.db)
             .await
     );
-    let attachments: Vec<Attachment> = tryr!(sqlx::query_as("SELECT a.id,a.set_id,CASE WHEN a.route IS NOT NULL THEN 'Route: '||a.route WHEN a.team_id IS NOT NULL THEN 'Team: '||t.name ELSE 'Virtual Key: '||k.label||' (#'||k.id||')' END AS target FROM guardrail_attachments a LEFT JOIN teams t ON t.id=a.team_id LEFT JOIN virtual_keys k ON k.id=a.key_id ORDER BY a.id LIMIT 1000").fetch_all(&st.db).await);
+    let attachments: Vec<Attachment> = tryr!(sqlx::query_as("SELECT a.id,a.set_id,CASE WHEN a.route IS NOT NULL THEN 'Route: '||a.route WHEN a.team_id IS NOT NULL THEN 'Team: '||t.name ELSE 'Virtual Key: '||k.label||' (#'||k.id||')' END AS target,CASE WHEN a.route IS NOT NULL THEN '/admin/routes#r-'||a.route WHEN a.team_id IS NOT NULL THEN '/admin/teams' ELSE '/admin/keys' END AS href FROM guardrail_attachments a LEFT JOIN teams t ON t.id=a.team_id LEFT JOIN virtual_keys k ON k.id=a.key_id WHERE a.set_id IN (SELECT id FROM guardrail_sets ORDER BY name LIMIT 64) ORDER BY a.id").fetch_all(&st.db).await);
     let mut add = Editor::new_set();
     let mut sets: Vec<Editor> = sets.iter().map(Editor::saved).collect();
     for a in attachments {
@@ -587,6 +652,7 @@ async fn render_page(st: &AppState, draft: Option<Editor>) -> Response {
             Some(id) => {
                 if let Some(ed) = sets.iter_mut().find(|e| e.id == Some(id)) {
                     draft.title = std::mem::take(&mut ed.title);
+                    draft.enabled = draft.posted_enabled.unwrap_or(ed.enabled);
                     draft.json = std::mem::take(&mut ed.json);
                     draft.attached = std::mem::take(&mut ed.attached);
                     *ed = draft;
@@ -604,7 +670,7 @@ async fn render_page(st: &AppState, draft: Option<Editor>) -> Response {
         detectors: &DETECTOR_INFO,
         routes: tryr!(db::small_choices(&st.db, "routes").await),
         teams: tryr!(db::small_choices(&st.db, "teams").await),
-        keys: tryr!(db::list_keys(&st.db).await),
+        key_choices: key_choices(tryr!(db::list_keys(&st.db).await)),
     });
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -664,21 +730,48 @@ async fn save(
     let name = set.name.as_str();
     let rules = tryr!(serde_json::to_string_pretty(&set.rules));
     let _guard = st.settings_write.lock().await;
+    let mut tx = tryr!(db::begin_write(&st.db, "guardrail_set").await);
     let result = if let Some(id) = ed.id {
-        sqlx::query("UPDATE guardrail_sets SET name=?,rules=?,hook_url=?,fail_closed=?,max_text_bytes=? WHERE id=?").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(id).execute(&st.db).await
+        let old: Option<(String, i64, bool)> = tryr!(
+            sqlx::query_as(
+                "SELECT name,json_array_length(rules),enabled FROM guardrail_sets WHERE id=?"
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+        );
+        let Some((old_name, old_rules, was_enabled)) = old else {
+            return form_error(STALE);
+        };
+        if ed.expect.as_ref().is_some_and(|e| *e != old_name) {
+            return form_error(STALE);
+        }
+        let result = sqlx::query("UPDATE guardrail_sets SET name=?,rules=?,hook_url=?,fail_closed=?,max_text_bytes=?,enabled=? WHERE id=?").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(ed.posted_enabled.unwrap_or(was_enabled)).bind(id).execute(&mut *tx).await;
+        // Only more rules, or a set that is enabled again, can break the
+        // combined limit.
+        let grows =
+            set.rules.len() as i64 > old_rules || (!was_enabled && ed.posted_enabled == Some(true));
+        if result.is_ok() && grows && tryr!(over_rule_limit(&mut tx, id).await) {
+            // The error page reads the pool: end the write first.
+            drop(tx);
+            drop(_guard);
+            return reject(&st, htmx, ed, Problem::top("", OVER_LIMIT)).await;
+        }
+        result
     } else {
         let count: i64 = tryr!(
             sqlx::query_scalar("SELECT count(*) FROM guardrail_sets")
-                .fetch_one(&st.db)
+                .fetch_one(&mut *tx)
                 .await
         );
         if count >= 64 {
             return form_error("Delete a rule set before you add another. The limit is 64.");
         }
-        sqlx::query("INSERT INTO guardrail_sets(name,rules,hook_url,fail_closed,max_text_bytes) VALUES(?,?,?,?,?)").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).execute(&st.db).await
+        sqlx::query("INSERT INTO guardrail_sets(name,rules,hook_url,fail_closed,max_text_bytes,enabled) VALUES(?,?,?,?,?,?)").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(ed.posted_enabled.unwrap_or(true)).execute(&mut *tx).await
     };
     if let Err(e) = result {
         let e = e.into();
+        drop(tx);
         drop(_guard);
         return if is_unique_violation(&e) {
             reject(
@@ -692,23 +785,183 @@ async fn save(
             internal(e)
         };
     }
-    let path = match ed.id {
-        Some(id) => format!("/admin/guardrails#set-{id}"),
-        None => "/admin/guardrails".into(),
+    let set_id = match ed.id {
+        Some(id) => id,
+        None => tryr!(
+            sqlx::query_scalar::<_, i64>("SELECT last_insert_rowid()")
+                .fetch_one(&mut *tx)
+                .await
+        ),
     };
-    saved(&path, "Guardrail rule set saved.")
+    tryr!(tx.commit().await);
+    let verb = if ed.id.is_some() { "saved" } else { "added" };
+    let mut message = format!("Guardrail rule set {name} {verb}.");
+    if set.rules.is_empty() && set.hook_url.is_empty() {
+        message.push_str(" It has no rules, so it does nothing.");
+    }
+    saved(
+        &back_to(&headers, "/admin/guardrails", &format!("set-{set_id}")),
+        &message,
+    )
 }
-async fn delete(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    tryr!(
-        sqlx::query("DELETE FROM guardrail_sets WHERE id=?")
-            .bind(id)
-            .execute(&st.db)
-            .await
+
+const OVER_LIMIT: &str = "This change would apply more than 256 rules to one request. Remove rules, or remove an attachment of the same Route, Team or Virtual Key.";
+
+/// set_id, route, team_id, key_id.
+type AttachmentRow = (i64, Option<String>, Option<i64>, Option<i64>);
+
+/// The rule sets of each attachment target, as one bit per set (there are at
+/// most 64 sets).
+struct Targets {
+    /// The bit and the rule count of each set. A disabled set counts no rules.
+    sets: HashMap<i64, (u64, usize)>,
+    /// The set combinations of the Routes, and 0 for a request without one.
+    routes: HashSet<u64>,
+    teams: HashMap<i64, u64>,
+    keys: HashMap<i64, u64>,
+}
+
+impl Targets {
+    async fn load(c: &mut sqlx::SqliteConnection) -> anyhow::Result<Self> {
+        let sizes: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id,CASE WHEN enabled THEN json_array_length(rules) ELSE 0 END FROM guardrail_sets ORDER BY id",
+        )
+        .fetch_all(&mut *c)
+        .await?;
+        let sets: HashMap<i64, (u64, usize)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, (id, n))| (*id, (1 << i, *n as usize)))
+            .collect();
+        let attachments: Vec<AttachmentRow> =
+            sqlx::query_as("SELECT set_id,route,team_id,key_id FROM guardrail_attachments")
+                .fetch_all(&mut *c)
+                .await?;
+        let (mut routes, mut teams, mut keys) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for (set, route, team, key) in attachments {
+            let set = sets[&set].0;
+            if let Some(route) = route {
+                *routes.entry(route).or_insert(0) |= set;
+            } else if let Some(team) = team {
+                *teams.entry(team).or_insert(0) |= set;
+            } else if let Some(key) = key {
+                *keys.entry(key).or_insert(0) |= set;
+            }
+        }
+        Ok(Self {
+            sets,
+            routes: routes.into_values().chain([0]).collect(),
+            teams,
+            keys,
+        })
+    }
+
+    /// True when the sets of `union` have more rules than the Proxy accepts.
+    fn too_many_rules(&self, union: u64) -> bool {
+        self.sets
+            .values()
+            .filter(|(bit, _)| union & bit != 0)
+            .map(|(_, n)| n)
+            .sum::<usize>()
+            > MAX_COMBINED_RULES
+    }
+}
+
+/// True when a request that uses rule set `set_id` would combine more rules
+/// than the Proxy accepts. A request has at most one Route, and the Team
+/// and Virtual Key of its caller.
+async fn over_rule_limit(c: &mut sqlx::SqliteConnection, set_id: i64) -> anyhow::Result<bool> {
+    let t = Targets::load(c).await?;
+    let mut callers: HashSet<u64> = t.teams.values().copied().chain([0]).collect();
+    let live: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT k.id,u.team_id FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.revoked_at IS NULL",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    for (key, team) in live {
+        let team = team.and_then(|id| t.teams.get(&id)).copied().unwrap_or(0);
+        callers.insert(team | t.keys.get(&key).copied().unwrap_or(0));
+    }
+    let changed = t.sets[&set_id].0;
+    Ok(t.routes.iter().any(|r| {
+        callers
+            .iter()
+            .any(|c| (r | c) & changed != 0 && t.too_many_rules(r | c))
+    }))
+}
+
+/// The form error for `rule_limit_exceeded`.
+pub(crate) const RULE_LIMIT_MESSAGE: &str = "This change would apply more than 256 Guardrail rules to one request. Remove rules, or remove a rule set attachment on the Guardrails page.";
+
+/// True when a caller of Team `team_id` with Virtual Key `key_id` would
+/// combine more rules than the Proxy accepts, on any Route or without one.
+/// Call it in the transaction that changes the caller, before the commit.
+pub(crate) async fn rule_limit_exceeded(
+    c: &mut sqlx::SqliteConnection,
+    team_id: Option<i64>,
+    key_id: Option<i64>,
+) -> anyhow::Result<bool> {
+    let t = Targets::load(c).await?;
+    let caller = team_id
+        .and_then(|id| t.teams.get(&id))
+        .copied()
+        .unwrap_or(0)
+        | key_id.and_then(|id| t.keys.get(&id)).copied().unwrap_or(0);
+    Ok(t.routes.iter().any(|r| t.too_many_rules(r | caller)))
+}
+
+/// The first choices of a Virtual Key picker: the active keys, with the text
+/// of `GET /admin/search/keys` (pickers.rs).
+pub(super) fn key_choices(keys: Vec<db::KeyRow>) -> Vec<(i64, String)> {
+    keys.into_iter()
+        .filter(|k| k.revoked_at.is_none())
+        .map(|k| (k.id, format!("{} ({}) - {}", k.label, k.prefix, k.user)))
+        .collect()
+}
+
+/// True when `id` names a Virtual Key that is not revoked.
+pub(super) async fn active_key(c: impl sqlx::SqliteExecutor<'_>, id: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM virtual_keys WHERE id=? AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(c)
+    .await?)
+}
+
+/// The hidden `expect` field: the name that the form was rendered with.
+#[derive(Deserialize)]
+struct Expect {
+    expect: Option<String>,
+}
+
+async fn delete(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<Expect>,
+) -> Response {
+    let _guard = st.settings_write.lock().await;
+    let name: Option<String> = tryr!(
+        sqlx::query_scalar(
+            "DELETE FROM guardrail_sets WHERE id=?1 AND (?2 IS NULL OR name=?2) RETURNING name"
+        )
+        .bind(id)
+        .bind(f.expect)
+        .fetch_optional(&st.db)
+        .await
     );
-    saved("/admin/guardrails", "Guardrail rule set deleted.")
+    let Some(name) = name else {
+        return form_error(STALE);
+    };
+    saved(
+        "/admin/guardrails",
+        &format!("Guardrail rule set {name} deleted."),
+    )
 }
 #[derive(Deserialize)]
 struct AttachForm {
+    expect: Option<String>,
     #[serde(default)]
     route_name: String,
     #[serde(default)]
@@ -719,6 +972,7 @@ struct AttachForm {
 async fn attach(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<AttachForm>,
 ) -> Response {
@@ -743,7 +997,7 @@ async fn attach(
                 .await
         );
         if found.is_none() {
-            return form_error("Select a listed Team.");
+            return field_error("team_name", "Select a listed Team.");
         }
         found
     };
@@ -752,9 +1006,28 @@ async fn attach(
     } else {
         match key.parse() {
             Ok(v) => Some(v),
-            Err(_) => return form_error("Select a listed Virtual Key."),
+            Err(_) => return field_error("key_id", "Select a listed Virtual Key."),
         }
     };
+    let _guard = st.settings_write.lock().await;
+    let mut tx = tryr!(db::begin_write(&st.db, "guardrail_attach").await);
+    let found: Option<String> = tryr!(
+        sqlx::query_scalar("SELECT name FROM guardrail_sets WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+    );
+    let Some(name) = found else {
+        return form_error(STALE);
+    };
+    if f.expect.is_some_and(|e| e != name) {
+        return form_error(STALE);
+    }
+    if let Some(key_id) = key_id
+        && !tryr!(active_key(&mut *tx, key_id).await)
+    {
+        return field_error("key_id", "Select a listed Virtual Key.");
+    }
     let result = sqlx::query(
         "INSERT INTO guardrail_attachments(set_id,route,team_id,key_id) VALUES(?,?,?,?)",
     )
@@ -762,30 +1035,74 @@ async fn attach(
     .bind((!route.is_empty()).then_some(route))
     .bind(team_id)
     .bind(key_id)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await;
-    if result.is_err() {
-        return form_error("Select a listed rule set and a listed Route, Team or Virtual Key.");
+    // The posted target field, and the target as a message names it.
+    let (field, target) = if !route.is_empty() {
+        ("route_name", format!("Route {route}"))
+    } else if let Some(key_id) = key_id {
+        ("key_id", format!("Virtual Key #{key_id}"))
+    } else {
+        ("team_name", format!("Team {team}"))
+    };
+    if let Err(e) = result {
+        return if is_unique_violation(&e.into()) {
+            field_error(
+                field,
+                "This rule set is already attached to that target. Select another target.",
+            )
+        } else {
+            field_error(field, "Select a listed Route, Team or Virtual Key.")
+        };
     }
+    if tryr!(over_rule_limit(&mut tx, id).await) {
+        return form_error(OVER_LIMIT);
+    }
+    tryr!(tx.commit().await);
     saved(
-        &format!("/admin/guardrails#set-{id}"),
-        "Guardrail attachment added.",
+        &back_to(&headers, "/admin/guardrails", &format!("set-{id}")),
+        &format!("Rule set {name} attached to {target}."),
     )
 }
-async fn detach(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+async fn detach(
+    _: Admin,
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<Expect>,
+) -> Response {
+    let _guard = st.settings_write.lock().await;
+    let found: Option<(i64, String, String)> = tryr!(
+        sqlx::query_as("SELECT a.set_id,s.name,CASE WHEN a.route IS NOT NULL THEN 'Route '||a.route WHEN a.team_id IS NOT NULL THEN 'Team '||(SELECT name FROM teams WHERE id=a.team_id) ELSE 'Virtual Key #'||a.key_id END FROM guardrail_attachments a JOIN guardrail_sets s ON s.id=a.set_id WHERE a.id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await
+    );
+    let Some((set_id, name, target)) = found else {
+        return form_error(STALE);
+    };
+    if f.expect.is_some_and(|e| e != name) {
+        return form_error(STALE);
+    }
     tryr!(
         sqlx::query("DELETE FROM guardrail_attachments WHERE id=?")
             .bind(id)
             .execute(&st.db)
             .await
     );
-    saved("/admin/guardrails", "Guardrail attachment deleted.")
+    saved(
+        &back_to(&headers, "/admin/guardrails", &format!("set-{set_id}")),
+        &format!("Attachment {target} of rule set {name} deleted."),
+    )
 }
 #[derive(Deserialize)]
 struct TestForm {
     set_id: i64,
     text: String,
     direction: Direction,
+    /// `expect_{id}`: the name of each listed rule set.
+    #[serde(flatten)]
+    expect: std::collections::HashMap<String, String>,
 }
 /// The matches of one rule in a test.
 struct Hit {
@@ -809,10 +1126,16 @@ async fn test(_: Admin, State(st): State<AppState>, Form(f): Form<TestForm>) -> 
             .await
     );
     let Some(set) = set else {
-        return form_error("Select a listed rule set.");
+        return form_error(STALE);
     };
+    if f.expect
+        .get(&format!("expect_{}", set.id))
+        .is_some_and(|e| *e != set.name)
+    {
+        return form_error(STALE);
+    }
     if f.direction == Direction::Both {
-        return form_error("Select request or response.");
+        return field_error("direction", "Select request or response.");
     }
     let mut config = tryr!(set.config());
     // A test must not send pasted text to an external service.
@@ -854,4 +1177,57 @@ async fn test(_: Admin, State(st): State<AppState>, Form(f): Form<TestForm>) -> 
         })
         .collect();
     Html(tryr!(TestResult { verdict, hits }.render())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rule_limit_counts_the_route_team_and_key_sets_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::connect(&format!("sqlite://{}/db.sqlite", dir.path().display()))
+            .await
+            .unwrap();
+        let mut c = db.acquire().await.unwrap();
+        // Sets 1 to 3 have 100 rules each; set 4 has 100 rules and is disabled.
+        let rules = serde_json::to_string(&vec![0; 100]).unwrap();
+        for (id, enabled) in [(1, true), (2, true), (3, true), (4, false)] {
+            sqlx::query("INSERT INTO guardrail_sets(id,name,rules,enabled) VALUES(?,?,?,?)")
+                .bind(id)
+                .bind(id.to_string())
+                .bind(&rules)
+                .bind(enabled)
+                .execute(&mut *c)
+                .await
+                .unwrap();
+        }
+        for sql in [
+            "INSERT INTO teams(id,name,created_at) VALUES(1,'t',0)",
+            "INSERT INTO users(id,name,created_at) VALUES(1,'u',0)",
+            "INSERT INTO virtual_keys(id,user_id,key_hash,prefix,created_at) VALUES(1,1,'h','p',0)",
+            "INSERT INTO routes(name,config_json) VALUES('chat','{}')",
+            "INSERT INTO guardrail_attachments(set_id,route) VALUES(1,'chat')",
+            "INSERT INTO guardrail_attachments(set_id,team_id) VALUES(2,1)",
+            "INSERT INTO guardrail_attachments(set_id,key_id) VALUES(4,1)",
+        ] {
+            sqlx::query(sql).execute(&mut *c).await.unwrap();
+        }
+        // 200 rules: the disabled set does not count.
+        assert!(!rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+        sqlx::query("INSERT INTO guardrail_attachments(set_id,key_id) VALUES(3,1)")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        // Route and key, or Route and Team: 200. All three: 300.
+        assert!(!rule_limit_exceeded(&mut c, None, Some(1)).await.unwrap());
+        assert!(!rule_limit_exceeded(&mut c, Some(1), None).await.unwrap());
+        assert!(rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+        // A set on two targets counts once.
+        sqlx::query("UPDATE guardrail_attachments SET set_id=2 WHERE set_id=3")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        assert!(!rule_limit_exceeded(&mut c, Some(1), Some(1)).await.unwrap());
+    }
 }

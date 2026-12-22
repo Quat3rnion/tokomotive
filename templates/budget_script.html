@@ -1,0 +1,19 @@
+<script>
+// Show only the Budget control of the selected window. Without JS both show.
+(() => {
+  const sync = select => {
+    const form = select.closest('form');
+    const rolling = select.value === 'rolling';
+    form.querySelectorAll('[data-budget-calendar]').forEach(e => { e.hidden = rolling; });
+    form.querySelectorAll('[data-budget-rolling]').forEach(e => { e.hidden = !rolling; });
+  };
+  const all = root => root.querySelectorAll('[data-budget-window]').forEach(sync);
+  // htmx swaps the body and runs this again: listen only once.
+  if (!window.tokoBudget) {
+    window.tokoBudget = true;
+    document.addEventListener('change', e => { if (e.target.matches('[data-budget-window]')) { sync(e.target); } });
+    document.addEventListener('reset', e => setTimeout(() => all(e.target)));
+  }
+  all(document);
+})();
+</script>

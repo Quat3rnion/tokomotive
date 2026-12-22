@@ -63,7 +63,7 @@ async function hook_result_is_hidden_until_signed_sample_completes() {
       headers: { origin: base },
     });
     assert.ok(created.ok());
-    const id = (await created.text()).match(/href="\/admin\/hooks#hook-(\d+)"/)[1];
+    const id = (await created.text()).match(/href="\/admin\/hooks\?created=(\d+)#hook-\d+"/)[1];
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -72,8 +72,8 @@ async function hook_result_is_hidden_until_signed_sample_completes() {
     assert.equal(await result.isVisible(), false, 'Empty Test-result box must be hidden');
     await page.getByRole('button', { name: 'Test signed sample' }).click();
     await result.waitFor({ state: 'visible' });
-    await page.waitForFunction(selector => document.querySelector(selector).textContent.includes('"outcome":"continue"'), `#test-${id}`);
-    const decision = JSON.parse(await result.textContent());
+    await page.waitForFunction(selector => /"outcome":\s*"continue"/.test(document.querySelector(selector).textContent), `#test-${id}`);
+    const decision = JSON.parse(await result.locator('pre').textContent());
     assert.equal(decision.status, 200);
     assert.equal(decision.decision.decision, 'continue');
     assert.ok(decision.latency_ms >= 0);

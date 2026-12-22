@@ -32,7 +32,8 @@ impl ServiceAccount {
     }
 }
 impl OAuthManager {
-    pub async fn configure_service_account(&self, name: &str, input: &str) -> Result<()> {
+    /// Returns false when the key was saved but the account health was not.
+    pub async fn configure_service_account(&self, name: &str, input: &str) -> Result<bool> {
         if input.len() > 32_768 {
             bail!("Service-account JSON is too large");
         }
@@ -49,14 +50,21 @@ impl OAuthManager {
         {
             bail!("Invalid service-account identity or token endpoint");
         }
-        account.assertion(self.now() / 1000)?;
+        let assertion = account.assertion(self.now() / 1000)?;
         let _guard = self.flight(name, Flow::GoogleVertex).await;
         self.validate(name, Flow::GoogleVertex).await?;
         let mut saved = self.load(name, Flow::GoogleVertex).await?;
+        // Mint with the new key first. A refused key must not touch the saved login.
+        let tokens = self
+            .refresh_response(name, &self.grant_config(), grant(assertion))
+            .await
+            .ok()
+            .filter(|t| Self::check_tokens(Flow::GoogleVertex, t).is_ok())
+            .context("Google did not accept the service-account key")?;
         let recovered = saved.last_error.is_some() || saved.refresh.last_error.is_some();
         saved.options = ClientOptions::default();
         saved.client_id = None;
-        saved.credential = None;
+        saved.credential = Some(self.minted(&account.client_email, tokens));
         saved.last_error = None;
         saved.refresh = Default::default();
         saved.service_account = Some(account);
@@ -68,12 +76,13 @@ impl OAuthManager {
             .lock()
             .await
             .remove(&(name.into(), Flow::GoogleVertex));
-        // Mint once so that the dashboard can report a connected credential.
-        self.service_account_token(name, &mut saved, None).await?;
+        self.refresh_succeeded(name, Flow::GoogleVertex, &mut saved)
+            .await?;
+        let healthy = self.recover_health(name, Flow::GoogleVertex).await;
         if recovered {
             self.refresh_event(name, Flow::GoogleVertex, true).await;
         }
-        Ok(())
+        Ok(healthy)
     }
     pub(super) async fn service_account_token(
         &self,
@@ -105,7 +114,23 @@ impl OAuthManager {
             .context("Missing service-account key")?;
         let assertion = account.assertion(self.now() / 1000)?;
         let email = account.client_email.clone();
-        let config = FlowConfig {
+        let config = self.grant_config();
+        let Some(tokens) = self
+            .refresh_tokens(name, Flow::GoogleVertex, &config, saved, grant(assertion))
+            .await?
+        else {
+            return self.usable_or_retrying(saved, rejected);
+        };
+        let token = tokens.access_token.clone();
+        saved.credential = Some(self.minted(&email, tokens));
+        self.refresh_succeeded(name, Flow::GoogleVertex, saved)
+            .await?;
+        self.recover_health(name, Flow::GoogleVertex).await;
+        Ok(token)
+    }
+    /// The JWT bearer grant has no client registration.
+    fn grant_config(&self) -> FlowConfig {
+        FlowConfig {
             flow_type: FlowType::PkcePaste,
             authorize: String::new(),
             device: None,
@@ -122,26 +147,22 @@ impl OAuthManager {
             instructions: "",
             device_pkce: false,
             basic_secret: false,
-        };
-        let Some(tokens) = self.refresh_tokens(name, Flow::GoogleVertex, &config, saved,
-            json!({"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion":assertion})).await? else {
-            return self.usable_or_retrying(saved, rejected);
-        };
-        let token = tokens.access_token.clone();
-        saved.credential = Some(Credential {
+        }
+    }
+    fn minted(&self, email: &str, tokens: Tokens) -> Credential {
+        Credential {
             access_token: tokens.access_token,
             refresh_token: String::new(),
             scope: "https://www.googleapis.com/auth/cloud-platform".into(),
             expires_at: self.now() + tokens.expires_in.unwrap_or(3600) * 1000,
             last_refresh: Some(self.now()),
-            account: Some(email),
+            account: Some(email.into()),
             plan: None,
             account_id: None,
             inference_base: None,
-        });
-        self.refresh_succeeded(name, Flow::GoogleVertex, saved)
-            .await?;
-        self.recover_health(name, Flow::GoogleVertex).await?;
-        Ok(token)
+        }
     }
+}
+fn grant(assertion: String) -> Value {
+    json!({"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion":assertion})
 }

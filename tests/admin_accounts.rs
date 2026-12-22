@@ -647,7 +647,7 @@ async fn every_mutating_route_enforces_the_role_matrix_and_hides_viewer_forms() 
                 | "/admin/logout"
                 | "/admin/settings/password"
                 | "/admin/oidc/link"
-                | "/admin/routes/try"
+                | "/admin/route-try"
         ) {
             continue;
         }
@@ -779,13 +779,13 @@ async fn viewer_can_try_model_resolution_without_mutation_or_upstream_calls() {
             .await
             .unwrap();
     assert!(page.contains("Try a model name"));
-    assert!(page.contains("action=\"/admin/routes/try\""));
+    assert!(page.contains("action=\"/admin/route-try\""));
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit")
         .fetch_one(&a.st.db)
         .await
         .unwrap();
     let r = a
-        .post("/admin/routes/try", &viewer, &[("model", "deepseek")])
+        .post("/admin/route-try", &viewer, &[("model", "deepseek")])
         .await;
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
@@ -991,10 +991,15 @@ async fn audit_records_mutations_without_secrets_and_has_filters_and_retention()
             .status(),
         303
     );
-    for (page, id) in [(1, 2), (2, 1)] {
+    let newest: i64 =
+        sqlx::query_scalar("SELECT max(id) FROM admin_audit WHERE target_type='teams'")
+            .fetch_one(&a.st.db)
+            .await
+            .unwrap();
+    for (cursor, id) in [(String::new(), 2), (format!("&after={newest}"), 1)] {
         let html =
             a.c.get(format!(
-                "{}/admin/audit?account=chief&target=teams&limit=1&page={page}",
+                "{}/admin/audit?account=chief&target=teams&limit=1{cursor}",
                 a.url
             ))
             .header("cookie", &owner)
@@ -1008,7 +1013,11 @@ async fn audit_records_mutations_without_secrets_and_has_filters_and_retention()
         assert!(html.contains("<table class=\"audit-table\">"));
         assert!(html.contains("<summary>Before and after"));
         assert!(html.contains(&format!("teams / {id}")));
-        assert!(html.contains(if page == 1 { "page=2" } else { "page=1" }));
+        assert!(html.contains(if cursor.is_empty() {
+            "after="
+        } else {
+            "before="
+        }));
     }
     let html =
         a.c.get(format!("{}/admin/audit?since=2099-01-01T00:00", a.url))
@@ -1123,7 +1132,7 @@ async fn audit_table_defaults_to_25_entries_and_keeps_explicit_page_size() {
         for column in ["Time (UTC)", "Account", "Action", "Target", "Result"] {
             assert!(html.contains(&format!("scope=\"col\">{column}</th>")));
         }
-        assert!(html.contains("page=2"));
+        assert!(html.contains("after="));
         assert!(html.contains("target=teams"));
         assert!(html.contains("role=\"region\" aria-label=\"Audit entries\" tabindex=\"0\""));
     }

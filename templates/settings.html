@@ -10,18 +10,20 @@
     <li><a href="#mode-h">Mode</a></li>
     <li><a href="#proxy-h">Proxy address</a></li>
     <li><a href="#server-h">Server and router</a></li>
+    {% if !base.viewer %}<li><a href="#cache-h">Exact response cache</a></li>{% endif %}
+    {% if base.owner %}<li><a href="#metrics-h">Metrics token</a></li>{% endif %}
     <li><a href="#egress-h">Global egress proxy</a></li>
-    {% if base.owner %}<li><a href="/admin/settings/secrets">Secret stores</a></li>{% endif %}
-    {% if base.owner %}<li><a href="/admin/settings/oidc">Single sign-on</a></li>{% endif %}
-    <li><a href="/admin/account">My account</a></li>
     {% if !base.simple %}<li><a href="#markup-h">Pricing</a></li>{% endif %}
     <li><a href="#models-dev-h">models.dev Sync</a></li>
     {% if !base.simple %}<li><a href="#alerts-h">Usage alerts</a></li>{% endif %}
     <li><a href="#observability-h">Traces and body capture</a></li>
     <li><a href="#exporters-h">Exporters</a></li>
-    <li><a href="#password-h">Change password</a></li>
+    {% if local_login %}<li><a href="#password-h">Change password</a></li>{% endif %}
     {% if base.owner %}<li><a href="#accounts-h">Admin accounts</a></li>{% endif %}
     {% if !base.viewer %}<li><a href="#audit-h">Audit log</a></li>{% endif %}
+    {% if base.owner %}<li><a href="/admin/settings/secrets">Secret stores</a></li>{% endif %}
+    {% if base.owner %}<li><a href="/admin/settings/oidc">Single sign-on</a></li>{% endif %}
+    <li><a href="/admin/account">My account</a></li>
   </ul>
 </nav>
 
@@ -55,6 +57,31 @@
 <section class="panel" id="server" aria-labelledby="server-h">
 <h2 id="server-h">Server and router</h2>
 <p class="muted">Changes apply at once, without a restart. The listen address and the database path are process options.</p>
+{% if base.viewer %}
+<dl class="kv">
+  <div><dt>Upstream timeout</dt><dd>{{ settings.upstream_timeout_secs }} seconds</dd></div>
+  <div><dt>Database writer wait limit</dt><dd>{{ settings.writer_timeout_secs }} seconds</dd></div>
+  <div><dt>Ledger spool limit</dt><dd>{{ settings.ledger_spool_max_bytes }} bytes</dd></div>
+  <div><dt>Audio upload limit</dt><dd>{{ settings.audio_upload_limit_mib }} MiB</dd></div>
+  <div><dt>File upload limit</dt><dd>{{ settings.file_upload_limit_mib }} MiB</dd></div>
+  {% if !base.simple %}<div><dt>Reserved output tokens</dt><dd>{{ settings.reserve_output_tokens }}</dd></div>{% endif %}
+  <div><dt>Session days</dt><dd>{{ settings.session_days }}</dd></div>
+  <div><dt>Adaptive exploration probability</dt><dd>{{ settings.router.adaptive_epsilon }}</dd></div>
+  <div><dt>Adaptive half-life</dt><dd>{{ settings.router.adaptive_half_life }} samples</dd></div>
+  <div><dt>Adaptive prior decay</dt><dd>{{ settings.router.adaptive_prior_decay_minutes }} minutes</dd></div>
+  <div><dt>Unknown model names</dt><dd>{% if let Some(route) = settings.router.unknown_model_route.as_deref() %}Send to Route {{ route }}{% else %}Reject{% endif %}</dd></div>
+  <div><dt>Quota exhaustion threshold</dt><dd>{{ settings.router.quota_exhausted_percent }}%</dd></div>
+  <div><dt>Failure threshold</dt><dd>{{ settings.router.failure_threshold }}</dd></div>
+  <div><dt>Cooldown</dt><dd>{{ settings.router.cooldown_secs }} seconds</dd></div>
+  <div><dt>Maximum attempts</dt><dd>{{ settings.router.max_attempts }}</dd></div>
+  <div><dt>Session affinity lifetime</dt><dd>{{ settings.router.session_affinity_ttl_secs }} seconds</dd></div>
+  <div><dt>Session affinity capacity</dt><dd>{{ settings.router.session_affinity_capacity }}</dd></div>
+  {% for limit in self.limit_fields() %}<div><dt>{{ limit.label }}</dt><dd>{% if limit.value.is_empty() %}Not set{% else %}{{ limit.value }}{% endif %}</dd></div>{% endfor %}
+  <div><dt>Cache entries</dt><dd>{{ settings.cache.max_entries }}</dd></div>
+  <div><dt>Cache total bytes</dt><dd>{{ settings.cache.max_bytes }}</dd></div>
+  <div><dt>Cache entry bytes</dt><dd>{{ settings.cache.max_entry_bytes }}</dd></div>
+</dl>
+{% endif %}
 <form method="post" action="/admin/settings" class="stack" aria-labelledby="server-h">
   <fieldset>
     <legend>Requests</legend>
@@ -88,7 +115,7 @@
     <p class="hint">Providers inherit these values unless their Advanced fields set an override. Blank request timeout uses Upstream timeout. Blank connect timeout is 15000 ms. Blank idle timeout and concurrency are unlimited. Blank wait and backoff base are zero. Blank retries tries each key once. Blank backoff maximum is 30000 ms. Blank jitter is Off. For streams, request timeout limits response headers only; idle timeout limits gaps between bytes.</p>
     {% call limits::fields(self.limit_fields(), "s-limits", self.jitter()) %}
   </details>
-  <fieldset aria-describedby="s-cache-help">
+  <fieldset id="cache-h" aria-describedby="s-cache-help">
     <legend>Exact response cache</legend>
     <p class="hint" id="s-cache-help">Enable the cache on each Route. Stored responses use the Master Key. Limits include encryption and metadata. Zero entries or bytes disables storage.</p>
     <div class="fields">
@@ -98,7 +125,7 @@
       {% if !base.simple %}<div class="field"><label for="s-cache-price">Hit Price (microdollars per request)</label><input id="s-cache-price" name="cache_hit_price_micros" type="number" min="0" value="{{ settings.cache.hit_price_micros }}" required inputmode="numeric"></div>{% endif %}
     </div>
   </fieldset>
-  {% if base.owner %}<fieldset>
+  {% if base.owner %}<fieldset id="metrics-h">
     <legend>Metrics token</legend>
     <div class="row">
       <div class="field wide"><label for="s-token">New metrics token</label><input id="s-token" type="password" name="metrics_token" autocomplete="new-password" spellcheck="false" aria-describedby="s-token-help"><p class="hint" id="s-token-help">{% if metrics_set %}A token is set. /metrics needs it as a bearer token. Leave the field blank to keep it.{% else %}No token is set, so /metrics is public. Enter a token to protect it.{% endif %}</p></div>
@@ -113,6 +140,7 @@
 <section class="panel" id="egress" aria-labelledby="egress-h">
 <h2 id="egress-h">Global egress proxy</h2>
 <p>Current proxy: <code>{{ egress_label }}</code></p>
+{% if base.owner %}
 <form method="post" action="/admin/settings/egress" class="stack" aria-labelledby="egress-h">
 <div class="fields">
 <div class="field"><label for="egress-mode">Connection</label><select id="egress-mode" name="mode"><option value="custom"{% if egress_set %} selected{% endif %}>Custom proxy (blank keeps saved URL)</option><option value="none"{% if !egress_set %} selected{% endif %}>None (direct connection)</option></select></div>
@@ -120,7 +148,9 @@
 </div>
 <p class="hint" id="egress-help">Use http, https, socks5 or socks5h. Include the port. Do not add a path, query or fragment. The Master Key encrypts the full URL. Providers can override this proxy. models.dev Sync and webhooks use only this global default. Only trusted Operators must change proxy URLs.</p>
 <div class="form-error" role="alert" tabindex="-1"></div><button>Save global proxy</button>
-</form></section>
+</form>
+{% else %}<p class="hint">Only an Owner can change this proxy.</p>{% endif %}
+</section>
 
 {% if !base.simple %}
 <section class="panel" id="pricing" aria-labelledby="markup-h">
@@ -133,6 +163,7 @@
   <h2 id="models-dev-h">models.dev Sync</h2>
   <p>Last accepted data check: {{ models_dev_updated }}. The bundled snapshot works offline.{% if !base.simple %} Sync updates unpinned Cost Cards, not old Ledger Entries.{% endif %}</p>
   {% if !models_dev_error.is_empty() %}<p class="bad" role="alert">{{ models_dev_error }}. Old data is kept.</p>{% endif %}
+  {% if base.viewer %}<dl class="kv"><div><dt>Model data URL</dt><dd>{{ models_dev_url }}</dd></div><div><dt>Daily sync</dt><dd>{% if models_dev_enabled %}On{% else %}Off{% endif %}</dd></div></dl>{% endif %}
   <form method="post" action="/admin/settings/models-dev" class="stack">
     <div class="field wide"><label for="md-url">Model data URL</label><input id="md-url" type="url" name="url" value="{{ models_dev_url }}" required spellcheck="false"></div>
     <label class="check"><input type="checkbox" name="enabled" {% if models_dev_enabled %}checked{% endif %}> Sync model data once a day</label>
@@ -148,42 +179,64 @@
 <section class="panel" id="alerts" aria-labelledby="alerts-h">
 <h2 id="alerts-h">Usage alerts and webhooks</h2>
 <p class="muted">Budget thresholds are percentages. Each subject sends each threshold once per period. Delivery does not block requests. The URL is encrypted and is not shown again.</p>
+{% if base.viewer %}
+<dl class="kv"><div><dt>Thresholds</dt><dd>{{ alert_thresholds }} (percent, all webhooks)</dd></div></dl>
+{% else %}
+<form method="post" action="/admin/settings/alerts/thresholds" class="stack" aria-labelledby="thresholds-h">
+<h3 id="thresholds-h">Alert thresholds (all webhooks)</h3>
+<div class="field"><label for="alert-thresholds">Thresholds (%)</label><input id="alert-thresholds" name="thresholds" value="{{ alert_thresholds }}" required aria-describedby="alert-thresholds-help"><p class="hint" id="alert-thresholds-help">Comma-separated, for example 50,80,100.</p></div>
+<div class="form-error" role="alert" tabindex="-1"></div><button>Save thresholds</button>
+</form>
+{% endif %}
+{% if webhooks.is_empty() %}<p class="empty">No webhooks yet.</p>{% endif %}
 {% for hook in webhooks %}
-<div class="item" aria-labelledby="hook-{{ hook.id }}-h">
-<div class="item-head"><h3 id="hook-{{ hook.id }}-h">{{ hook.host }}</h3><span class="muted">Last delivery: {{ hook.last_status }}</span></div>
-<form method="post" action="/admin/settings/alerts" class="stack" aria-label="Edit webhook {{ hook.host }}">
+<div class="item" id="hook-{{ hook.id }}" aria-labelledby="hook-{{ hook.id }}-h">
+<div class="item-head"><h3 id="hook-{{ hook.id }}-h">{{ hook.label() }}</h3>{% if !hook.enabled %}<span class="tag">Disabled</span>{% endif %}<span class="muted">Last delivery: {{ hook.last_status }}{{ self.delivered(hook) }}</span></div>
+{% if base.viewer %}<dl class="kv"><div><dt>Format</dt><dd>{{ hook.format }}</dd></div><div><dt>Enabled</dt><dd>{% if hook.enabled %}Yes{% else %}No{% endif %}</dd></div></dl>{% endif %}
+<form method="post" action="/admin/settings/alerts" class="stack" aria-label="Edit webhook {{ hook.label() }}">
 <input type="hidden" name="id" value="{{ hook.id }}">
 <div class="fields">
 <div class="field wide"><label for="hook-{{ hook.id }}-url">New webhook URL</label><input id="hook-{{ hook.id }}-url" type="url" name="url" autocomplete="off" placeholder="Blank keeps the URL"></div>
 <div class="field"><label for="hook-{{ hook.id }}-format">Format</label><select id="hook-{{ hook.id }}-format" name="format"><option value="generic"{% if hook.format == "generic" %} selected{% endif %}>Generic JSON</option><option value="discord"{% if hook.format == "discord" %} selected{% endif %}>Discord</option><option value="slack"{% if hook.format == "slack" %} selected{% endif %}>Slack</option></select></div>
-<div class="field"><label for="hook-{{ hook.id }}-thresholds">Thresholds (%)</label><input id="hook-{{ hook.id }}-thresholds" name="thresholds" value="{{ alert_thresholds }}" required><p class="hint">Comma-separated, for example 50,80,100.</p></div>
 </div>
 <label class="check"><input type="checkbox" name="enabled"{% if hook.enabled %} checked{% endif %}> Enabled</label>
 <div class="form-error" role="alert" tabindex="-1"></div>
-<div class="row"><button>Save webhook</button></div>
+<div class="row"><button aria-label="Save webhook {{ hook.label() }}">Save webhook</button></div>
 </form>
 <div class="row">
-<form method="post" action="/admin/settings/alerts/{{ hook.id }}/test" class="inline"><button class="ghost" aria-label="Send a test to {{ hook.host }}">Send test</button></form>
-<form method="post" action="/admin/settings/alerts/{{ hook.id }}/delete" class="inline"><button class="danger" aria-label="Delete webhook {{ hook.host }}">Delete webhook</button></form>
+{% if hook.enabled %}<form method="post" action="/admin/settings/alerts/{{ hook.id }}/test" class="inline"><button class="ghost" aria-label="Send test to {{ hook.label() }}">Send test</button></form>{% elif !base.viewer %}<p class="hint">Enable this webhook and save it to send a test.</p>{% endif %}
+<form method="post" action="/admin/settings/alerts/{{ hook.id }}/delete" class="inline" data-confirm="Delete webhook {{ hook.label() }}? Its URL is not shown again."><button class="danger" aria-label="Delete webhook {{ hook.label() }}">Delete webhook</button></form>
 </div>
 </div>
 {% endfor %}
+{% if !base.viewer %}
 <h3>Add a webhook</h3>
 <form method="post" action="/admin/settings/alerts" class="stack" aria-label="Add a webhook">
 <div class="fields">
 <div class="field wide"><label for="alert-url">Webhook URL</label><input id="alert-url" type="url" name="url" required autocomplete="off" placeholder="https://example.com/webhook"></div>
 <div class="field"><label for="alert-format">Format</label><select id="alert-format" name="format"><option value="generic">Generic JSON</option><option value="discord">Discord</option><option value="slack">Slack</option></select></div>
-<div class="field"><label for="alert-thresholds">Thresholds (%)</label><input id="alert-thresholds" name="thresholds" value="{{ alert_thresholds }}" required aria-describedby="alert-thresholds-help"><p class="hint" id="alert-thresholds-help">Comma-separated, for example 50,80,100.</p></div>
 </div>
 <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
 <div class="form-error" role="alert" tabindex="-1"></div><button>Add webhook</button>
 </form>
+{% endif %}
 </section>
 {% endif %}
 
 <section class="panel" id="observability" aria-labelledby="observability-h">
 <h2 id="observability-h">Traces and body capture</h2>
 <p class="muted">OTLP/HTTP JSON export is off by default. Export uses a bounded queue. A full queue drops traces, not requests. Body capture is off by default. Enable it on a Route or Virtual Key. Only Admins can read captured bodies.</p>
+{% if base.viewer %}
+<dl class="kv">
+  <div><dt>Export traces</dt><dd>{% if observability.enabled %}On{% else %}Off{% endif %}</dd></div>
+  <div><dt>Collector endpoint</dt><dd>{% if observability.endpoint.is_empty() %}Not set{% else %}{{ observability.endpoint }}{% endif %}</dd></div>
+  <div><dt>Service name</dt><dd>{{ observability.service_name }}</dd></div>
+  <div><dt>Sample ratio</dt><dd>{{ observability.sample_ratio }}</dd></div>
+  <div><dt>Collector headers</dt><dd>{% if export_headers_set %}Saved{% else %}Not set{% endif %}</dd></div>
+  <div><dt>Body size cap</dt><dd>{{ observability.body_cap }} bytes</dd></div>
+  <div><dt>Body retention</dt><dd>{{ observability.retention_days }} days</dd></div>
+</dl>
+{% endif %}
 <form method="post" action="/admin/settings/observability" class="stack" aria-labelledby="observability-h">
 <fieldset>
 <legend>Trace export</legend>
@@ -209,6 +262,7 @@
 
 {% include "exporters.html" %}
 
+{% if local_login %}
 <section class="panel" id="password" aria-labelledby="password-h">
 <h2 id="password-h">Change password</h2>
 <p class="muted">Your sessions end when you change your password. Other accounts stay logged in. The environment password resets the admin account at the next start.</p>
@@ -221,21 +275,23 @@
   <button>Change password</button>
 </form>
 </section>
+{% endif %}
 {% if base.owner %}
 <section class="panel" id="accounts" aria-labelledby="accounts-h">
 <h2 id="accounts-h">Admin accounts</h2>
-<p><a href="/admin/account">Link your account to Single sign-on</a>. An Owner can also start a link for an account below.</p>
-<p class="muted">Owner: all settings and accounts. Admin: configuration without accounts or metrics credentials. Viewer: read-only, with own password and logout.</p>
+{% if sso %}<p><a href="/admin/account">Link your account to Single sign-on</a>. An Owner can also start a link for an account below.</p>{% endif %}
+<p class="muted">Owner: all settings and accounts. Admin: configuration without accounts or metrics credentials. Viewer: read-only, with own password and logout. One Owner with a password must remain.</p>
 {% for account in accounts %}
-<div class="item">
+<div class="item" id="account-{{ account.id }}">
+<p class="muted">{{ account.username }}. Login: {% if account.local_login %}Password{% else %}Single sign-on{% endif %}</p>
 <form method="post" action="/admin/settings/accounts/{{ account.id }}" class="row" aria-label="Edit account {{ account.username }}">
 <div class="field"><label for="acc-{{ account.id }}-name">Username</label><input id="acc-{{ account.id }}-name" name="username" value="{{ account.username }}" maxlength="64" required autocomplete="off" spellcheck="false"></div>
 <div class="field"><label for="acc-{{ account.id }}-role">Role</label><select id="acc-{{ account.id }}-role" name="role"><option value="owner" {% if account.role == "owner" %}selected{% endif %}>Owner</option><option value="admin" {% if account.role == "admin" %}selected{% endif %}>Admin</option><option value="viewer" {% if account.role == "viewer" %}selected{% endif %}>Viewer</option></select></div>
-<div class="field"><label for="acc-{{ account.id }}-pw">New password</label><input id="acc-{{ account.id }}-pw" name="password" type="password" minlength="8" autocomplete="new-password" placeholder="Leave blank to keep"></div>
+{% if account.local_login %}<div class="field"><label for="acc-{{ account.id }}-pw">New password</label><input id="acc-{{ account.id }}-pw" name="password" type="password" minlength="8" autocomplete="new-password" placeholder="Leave blank to keep"></div>{% endif %}
 <button aria-label="Save account {{ account.username }}">Save</button>
 </form>
 <form method="post" action="/admin/settings/accounts/{{ account.id }}/delete" class="inline" data-confirm="Delete account {{ account.username }}? Its sessions will end."><button class="danger" aria-label="Delete account {{ account.username }}">Delete account</button></form>
-<form method="post" action="/admin/oidc/link" data-plain><input type="hidden" name="account_id" value="{{ account.id }}"><button class="ghost">Link OIDC identity to {{ account.username }}</button></form>
+{% if sso %}<form method="post" action="/admin/oidc/link" data-plain><input type="hidden" name="account_id" value="{{ account.id }}"><button class="ghost" aria-label="Link OIDC identity to {{ account.username }}">Link OIDC identity</button></form>{% endif %}
 </div>
 {% endfor %}
 <h3>Add an admin account</h3>
@@ -264,6 +320,18 @@
     const sync = () => { field.disabled = box.checked; if (box.checked) { field.value = ''; } };
     box.addEventListener('change', sync);
     sync();
+  });
+  // "None (direct connection)" takes no URL.
+  const mode = document.getElementById('egress-mode');
+  if (mode) {
+    const url = document.getElementById('egress-url');
+    const sync = () => { url.disabled = mode.value === 'none'; if (url.disabled) { url.value = ''; } };
+    mode.addEventListener('change', sync);
+    sync();
+  }
+  // The request disables the button, which drops focus: put it back.
+  document.querySelectorAll('[data-exporter-test]').forEach(form => {
+    form.addEventListener('htmx:afterRequest', () => form.querySelector('button').focus());
   });
   document.querySelectorAll('[data-exporter-form]').forEach(form => {
     if (form.dataset.referenceLocked === 'true') { return; }

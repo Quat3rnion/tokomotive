@@ -572,26 +572,8 @@ impl Config {
             if !names.insert(&r.name) {
                 bail!("A Route named {} already exists.", r.name);
             }
-            for d in &r.deployments {
-                if d.model.trim().is_empty() {
-                    bail!(
-                        "Route {} needs an upstream model for each Deployment.",
-                        r.name
-                    );
-                }
-                if !self.providers.iter().any(|p| p.name == d.provider) {
-                    bail!(
-                        "Route {} uses an unknown Provider {}. Add the Provider first.",
-                        r.name,
-                        d.provider
-                    );
-                }
-                if d.weight == 0 {
-                    bail!(
-                        "Route {} has a zero deployment weight. Use 1 or more.",
-                        r.name
-                    );
-                }
+            if let Err((_, message)) = r.check_deployments(&self.providers) {
+                bail!(message);
             }
         }
         for m in &self.models {
@@ -644,6 +626,45 @@ pub fn validate_name(name: &str) -> Result<()> {
         bail!("Names must contain only letters, digits, dot, underscore or hyphen.");
     }
     Ok(())
+}
+
+impl RouteCfg {
+    /// The first invalid Deployment: its form field and a message.
+    pub fn check_deployments(
+        &self,
+        providers: &[ProviderCfg],
+    ) -> std::result::Result<(), (&'static str, String)> {
+        for d in &self.deployments {
+            if d.model.trim().is_empty() {
+                return Err((
+                    "deployment_model",
+                    format!(
+                        "Route {} needs an upstream model for each Deployment.",
+                        self.name
+                    ),
+                ));
+            }
+            if !providers.iter().any(|p| p.name == d.provider) {
+                return Err((
+                    "deployment_provider",
+                    format!(
+                        "Route {} uses an unknown Provider {}. Add the Provider first.",
+                        self.name, d.provider
+                    ),
+                ));
+            }
+            if d.weight == 0 {
+                return Err((
+                    "deployment_weight",
+                    format!(
+                        "Route {} has a zero deployment weight. Use 1 or more.",
+                        self.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The value of the environment variable when set and not empty, else the

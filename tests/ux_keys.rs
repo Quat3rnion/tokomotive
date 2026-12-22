@@ -292,7 +292,7 @@ async fn list_filters_follow_the_heading_and_intro_and_are_not_panels() {
         let html = a.page(&format!("/admin/{path}")).await;
         let content = html.split("<h1>").nth(1).unwrap();
         let intro = content.find("</p>").unwrap();
-        let filter = content.find("aria-label=\"Search by name\"").unwrap();
+        let filter = content.find("class=\"row list-filter\"").unwrap();
         assert!(intro < filter, "{path}: intro must precede search");
         assert!(
             html.contains("<form method=\"get\" class=\"row list-filter\""),
@@ -387,7 +387,7 @@ async fn user_filter_lists_their_keys_and_preselects_them() {
             .await
             .unwrap();
     }
-    let html = a.page(&format!("/admin/keys?user={jonas}")).await;
+    let html = a.page(&format!("/admin/keys?user_id={jonas}")).await;
     assert!(html.contains("jonas-laptop"));
     assert!(!html.contains("maria-laptop"));
     assert!(html.contains("<select id=\"key-user\" name=\"user_name\" required><option value=\"\">Choose a User</option><option value=\"jonas\" selected>jonas</option>"));

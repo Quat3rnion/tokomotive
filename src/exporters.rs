@@ -266,6 +266,25 @@ pub(crate) struct Delivery {
     status: Option<u16>,
     outcome: &'static str,
 }
+impl Delivery {
+    pub(crate) fn sentence(&self) -> String {
+        match (self.outcome, self.status) {
+            ("sent", Some(code)) => {
+                format!("Test sample sent. The endpoint accepted it (HTTP {code}).")
+            }
+            ("queue_full", _) => {
+                "Test not sent. The export queue is full. Try again in a moment.".into()
+            }
+            (_, Some(code @ (401 | 403))) => format!(
+                "Test failed. The endpoint answered HTTP {code}. Check the API key and the site."
+            ),
+            (_, Some(code)) => format!(
+                "Test failed. The endpoint answered HTTP {code}. Check the site and the endpoint."
+            ),
+            _ => "Test failed. No response from the endpoint. Check the site and network.".into(),
+        }
+    }
+}
 async fn deliver(st: &AppState, exporter: &Exporter, events: &[Event], count: u64) -> Delivery {
     let result = tokio::time::timeout(Duration::from_secs(45), send(st, exporter, events)).await;
     let status = result.ok().and_then(Result::ok);

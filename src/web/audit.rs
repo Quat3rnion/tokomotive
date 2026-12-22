@@ -37,6 +37,17 @@ fn public_json(value: Value) -> Value {
         "rates",
         "kind",
         "markup_bp",
+        // Route response cache and semantic cache settings.
+        "cache",
+        "semantic",
+        "enabled",
+        "ttl_secs",
+        "scope",
+        "embedding_model",
+        "threshold",
+        "max_chars",
+        "max_vectors",
+        "timeout_ms",
     ];
     match value {
         Value::Object(map) => Value::Object(
@@ -50,6 +61,50 @@ fn public_json(value: Value) -> Value {
     }
 }
 
+/// Rule names, ids and actions. Conditions can hold header values and reject
+/// messages are free text, so both are only counted.
+fn rule_summary(rules: &Value) -> Value {
+    let action = |action: &Value| {
+        json!({
+            "type": action["type"],
+            "route": action["route"],
+            "deployments": action["deployments"].as_array().map(Vec::len),
+        })
+    };
+    let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
+    rules
+        .iter()
+        .map(|rule| {
+            let conditions = rule["conditions"].as_object().map_or(0, |c| {
+                c.values()
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                    .count()
+            });
+            json!({
+                "id": rule["id"],
+                "name": rule["name"],
+                "enabled": rule["enabled"],
+                "no_fallback": rule["no_fallback"],
+                "conditions": conditions,
+                "action": action(&rule["action"]),
+                "canary_percent_bp": rule["canary"]["percent_bp"],
+                "canary_action": rule["canary"].is_object().then(|| action(&rule["canary"]["action"])),
+            })
+        })
+        .collect()
+}
+
+/// Run a query that returns one JSON object per row.
+async fn objects(st: &AppState, sql: &str) -> anyhow::Result<Value> {
+    let values: Vec<String> = sqlx::query_scalar(sql).fetch_all(&st.db).await?;
+    Ok(Value::Array(
+        values
+            .iter()
+            .map(|v| serde_json::from_str(v))
+            .collect::<Result<_, _>>()?,
+    ))
+}
+
 async fn rows(st: &AppState, table: &str, fields: &[&str], extra: &str) -> anyhow::Result<Value> {
     // All SQL fragments come from the static allowlists below, never the request.
     let columns = fields
@@ -57,23 +112,22 @@ async fn rows(st: &AppState, table: &str, fields: &[&str], extra: &str) -> anyho
         .map(|f| format!("'{f}',{f}"))
         .collect::<Vec<_>>()
         .join(",");
-    let values: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT json_object({columns}) FROM {table} {extra}"
-    ))
-    .fetch_all(&st.db)
+    let mut values = objects(
+        st,
+        &format!("SELECT json_object({columns}) FROM {table} {extra}"),
+    )
     .await?;
-    let mut values = values
-        .into_iter()
-        .map(|v| serde_json::from_str::<Value>(&v))
-        .collect::<Result<Vec<_>, _>>()?;
-    for row in &mut values {
+    for row in values.as_array_mut().into_iter().flatten() {
         for field in ["config_json", "spec", "runtime"] {
             if let Some(value) = row.get_mut(field) {
                 *value = public_json(serde_json::from_str(value.as_str().unwrap_or("null"))?);
             }
         }
+        if let Some(value) = row.get_mut("rules") {
+            *value = rule_summary(&serde_json::from_str(value.as_str().unwrap_or("[]"))?);
+        }
     }
-    Ok(Value::Array(values))
+    Ok(values)
 }
 async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
     let mut value = serde_json::Map::new();
@@ -146,7 +200,14 @@ async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
         "teams" => {
             table!(
                 "teams",
-                ["id", "name", "budget_micros", "budget_period"],
+                [
+                    "id",
+                    "name",
+                    "budget_micros",
+                    "budget_period",
+                    "mcp_all",
+                    "mcp_allow"
+                ],
                 "ORDER BY id"
             );
         }
@@ -164,7 +225,10 @@ async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
                     "budget_micros",
                     "budget_period",
                     "expires_at",
-                    "revoked_at"
+                    "revoked_at",
+                    "capture_bodies",
+                    "mcp_all",
+                    "mcp_allow"
                 ],
                 "ORDER BY id"
             );
@@ -193,7 +257,11 @@ async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
             value.insert("credential_metadata".into(), json!(counts));
         }
         "routes" => {
-            table!("routes", ["name", "config_json"], "ORDER BY name");
+            table!(
+                "routes",
+                ["name", "config_json", "capture_bodies", "rules"],
+                "ORDER BY name"
+            );
         }
         "models" => {
             table!(
@@ -212,6 +280,29 @@ async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
             table!(
                 "cards",
                 ["id", "model_id", "team_id", "kind", "spec", "source"],
+                "ORDER BY id"
+            );
+        }
+        "mcp" => {
+            // No URL and no credential: only the URL scheme names the transport.
+            value.insert(
+                "mcp_servers".into(),
+                objects(st, "SELECT json_object('id',id,'name',name,'enabled',enabled,'transport',substr(url,1,instr(url,':')-1),'auth',auth,'allow_private',allow_private,'tools',json_array_length(tools_json)) FROM mcp_servers ORDER BY id").await?,
+            );
+            table!(
+                "settings",
+                ["key", "value"],
+                "WHERE key IN ('mcp_retention_days','mcp_max_rows') ORDER BY key"
+            );
+        }
+        "guardrails" => {
+            value.insert(
+                "guardrail_sets".into(),
+                objects(st, "SELECT json_object('id',id,'name',name,'enabled',enabled,'rules',json_array_length(rules),'fail_closed',fail_closed,'max_text_bytes',max_text_bytes) FROM guardrail_sets ORDER BY id").await?,
+            );
+            table!(
+                "guardrail_attachments",
+                ["id", "set_id", "route", "team_id", "key_id"],
                 "ORDER BY id"
             );
         }
@@ -270,6 +361,8 @@ fn changed_id(target: &str, before: &str, after: &str) -> Option<String> {
         "alerts" => ("alert_webhooks", "id"),
         "hooks" => ("hooks", "id"),
         "exporters" => ("exporters", "id"),
+        "mcp" => ("mcp_servers", "id"),
+        "guardrails" => ("guardrail_sets", "id"),
         _ => return None,
     };
     let before: Value = serde_json::from_str(before).ok()?;
@@ -392,10 +485,9 @@ pub(super) async fn run(
     response
 }
 
+/// Every value arrives as text, so that the page can name a bad one.
 #[derive(Default, Deserialize)]
 pub(super) struct AuditQuery {
-    #[serde(flatten)]
-    page: PageQuery,
     #[serde(default)]
     account: String,
     #[serde(default)]
@@ -406,6 +498,54 @@ pub(super) struct AuditQuery {
     since: String,
     #[serde(default)]
     until: String,
+    #[serde(default)]
+    limit: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+}
+impl AuditQuery {
+    fn filtered(&self) -> bool {
+        [
+            &self.account,
+            &self.action,
+            &self.target,
+            &self.since,
+            &self.until,
+        ]
+        .into_iter()
+        .any(|v| !v.is_empty())
+    }
+    fn page(&self) -> Result<PageQuery, &'static str> {
+        let number = |v: &str, error: &'static str| {
+            (!v.is_empty())
+                .then(|| v.parse::<i64>().map_err(|_| error))
+                .transpose()
+        };
+        Ok(PageQuery {
+            limit: number(
+                &self.limit,
+                "Page size must be a whole number from 1 to 200.",
+            )?
+            .or(Some(25)),
+            before: number(
+                &self.before,
+                "The page position \"before\" must be a number.",
+            )?,
+            after: number(&self.after, "The page position \"after\" must be a number.")?,
+            ..Default::default()
+        })
+    }
+}
+/// A UTC date and time of a `datetime-local` filter.
+fn filter_time(value: &str) -> Result<Option<i64>, ()> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
+        .map(|d| Some(d.and_utc().timestamp()))
+        .map_err(|_| ())
 }
 #[derive(sqlx::FromRow)]
 struct AuditRow {
@@ -418,6 +558,9 @@ struct AuditRow {
     summary: String,
     before_json: String,
     after_json: String,
+    /// "users 3 name: \"a\" -> \"b\"", one line per changed public field.
+    #[sqlx(skip)]
+    changes: Vec<String>,
 }
 impl AuditRow {
     fn result(&self) -> &str {
@@ -428,13 +571,135 @@ impl AuditRow {
             .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
             .unwrap_or_default()
     }
+    fn account_link(&self) -> String {
+        filter_link("account", &self.account)
+    }
+    fn target_link(&self) -> String {
+        if self.target_id.is_empty() {
+            filter_link("target", &self.target_type)
+        } else {
+            filter_link(
+                "target",
+                &format!("{}/{}", self.target_type, self.target_id),
+            )
+        }
+    }
+    /// List the changed fields and indent the JSON. Equal documents are not
+    /// shown: they are cleared.
+    fn prepare(&mut self) {
+        if self.before_json == self.after_json {
+            self.before_json.clear();
+            self.after_json.clear();
+            return;
+        }
+        let before = serde_json::from_str::<Value>(&self.before_json);
+        let after = serde_json::from_str::<Value>(&self.after_json);
+        // `null` after is an operation that did not report its outcome.
+        if let (Ok(before), Ok(after)) = (&before, &after)
+            && !before.is_null()
+            && !after.is_null()
+        {
+            diff("", before, after, &mut self.changes);
+        }
+        for (text, value) in [
+            (&mut self.before_json, before),
+            (&mut self.after_json, after),
+        ] {
+            if let Some(pretty) = value
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            {
+                *text = pretty;
+            }
+        }
+    }
 }
+fn filter_link(name: &str, value: &str) -> String {
+    crate::pagination::link("/admin/audit", &[(name, Some(value.to_owned()))])
+}
+
+/// Rows of an unordered snapshot collection, by their identity. None when
+/// the identities are not unique.
+fn keyed(value: &Value) -> Option<std::collections::BTreeMap<String, &Value>> {
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string())
+    };
+    let rows = value.as_array()?;
+    let map = rows
+        .iter()
+        .map(|row| {
+            let id = ["id", "name", "key", "provider"]
+                .iter()
+                .find_map(|k| row.get(k))?;
+            let mut id = text(id);
+            // One Provider can hold a login of each flow.
+            if let Some(flow) = row.get("flow") {
+                id = format!("{id} {}", text(flow));
+            }
+            Some((id, row))
+        })
+        .collect::<Option<std::collections::BTreeMap<_, _>>>()?;
+    (map.len() == rows.len()).then_some(map)
+}
+fn diff(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
+    if before == after {
+        return;
+    }
+    let join = |key: &str| {
+        if path.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{path} {key}")
+        }
+    };
+    if let (Value::Object(a), Value::Object(b)) = (before, after) {
+        let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        for name in names {
+            diff(
+                &join(name),
+                a.get(name).unwrap_or(&Value::Null),
+                b.get(name).unwrap_or(&Value::Null),
+                out,
+            );
+        }
+    } else if let (Value::Array(a), Value::Array(b)) = (before, after)
+        // The order of these decides dispatch: compare them by position.
+        && (path.ends_with(" deployments") || path.ends_with(" rules"))
+    {
+        for i in 0..a.len().max(b.len()) {
+            let at = join(&(i + 1).to_string());
+            match (a.get(i), b.get(i)) {
+                (Some(x), Some(y)) => diff(&at, x, y, out),
+                (Some(_), None) => out.push(format!("{at}: removed")),
+                _ => out.push(format!("{at}: added")),
+            }
+        }
+    } else if let (Some(a), Some(b)) = (keyed(before), keyed(after)) {
+        let ids: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        for id in ids {
+            match (a.get(id), b.get(id)) {
+                (Some(x), Some(y)) => diff(&join(id), x, y, out),
+                (Some(_), None) => out.push(format!("{}: removed", join(id))),
+                _ => out.push(format!("{}: added", join(id))),
+            }
+        }
+    } else {
+        out.push(format!("{path}: {before} -> {after}"));
+    }
+}
+
 #[derive(Template)]
 #[template(path = "audit.html")]
 struct AuditPage {
     base: Base,
     rows: Vec<AuditRow>,
     q: AuditQuery,
+    limit: i64,
+    filtered: bool,
+    /// Label and address of each quick range.
+    ranges: [(&'static str, String); 3],
     pager: Pager,
 }
 
@@ -442,27 +707,77 @@ pub(super) async fn page(
     _: Admin,
     State(st): State<AppState>,
     OriginalUri(uri): OriginalUri,
-    Query(mut q): Query<AuditQuery>,
+    Query(q): Query<AuditQuery>,
 ) -> Response {
-    q.page.limit.get_or_insert(25);
-    let time = |s: &str| -> anyhow::Result<Option<i64>> {
-        if s.is_empty() {
-            return Ok(None);
-        }
-        let date = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
-            .map_err(|_| anyhow::anyhow!("Use a UTC date and time."))?;
-        Ok(Some(date.and_utc().timestamp()))
+    let bad_filter = |message: &str| {
+        page_error_with(
+            StatusCode::BAD_REQUEST,
+            "The filter was not applied",
+            message,
+            ("/admin/audit", "Clear filters"),
+        )
     };
-    let since = tryform!(time(&q.since));
-    let until = tryform!(time(&q.until));
-    let mut rows=tryr!(sqlx::query_as("SELECT id,time,account,action,target_type,target_id,summary,before_json,after_json FROM admin_audit WHERE (?='' OR account=?) AND (?='' OR instr(action,?)>0) AND (?='' OR target_type=? OR target_id=?) AND (? IS NULL OR time>=?) AND (? IS NULL OR time<=?) ORDER BY id DESC LIMIT ? OFFSET ?")
-        .bind(&q.account).bind(&q.account).bind(&q.action).bind(&q.action).bind(&q.target).bind(&q.target).bind(&q.target)
-        .bind(since).bind(since).bind(until).bind(until).bind(q.page.limit()+1).bind(q.page.offset()).fetch_all(&st.db).await);
-    let pager = Pager::offset(&uri.to_string(), &q.page, rows.len());
-    rows.truncate(q.page.limit() as usize);
+    let paging = match q.page() {
+        Ok(paging) => paging,
+        Err(message) => return bad_filter(message),
+    };
+    let Ok(since) = filter_time(&q.since) else {
+        return bad_filter(
+            "From (UTC) is not a date and time. Use a value such as 2026-01-31T14:30.",
+        );
+    };
+    let Ok(until) = filter_time(&q.until) else {
+        return bad_filter(
+            "Until (UTC) is not a date and time. Use a value such as 2026-01-31T14:30.",
+        );
+    };
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT id,time,account,action,target_type,target_id,summary,before_json,after_json FROM admin_audit WHERE 1=1",
+    );
+    if !q.account.is_empty() {
+        query.push(" AND account=").push_bind(&q.account);
+    }
+    if !q.action.is_empty() {
+        query
+            .push(" AND instr(action,")
+            .push_bind(&q.action)
+            .push(")>0");
+    }
+    if !q.target.is_empty() {
+        query
+            .push(" AND (target_type=")
+            .push_bind(&q.target)
+            .push(" OR target_id=")
+            .push_bind(&q.target)
+            .push(" OR target_type||'/'||target_id=")
+            .push_bind(&q.target)
+            .push(")");
+    }
+    if let Some(since) = since {
+        query.push(" AND time>=").push_bind(since);
+    }
+    // The filter has minutes: the whole end minute counts.
+    if let Some(until) = until {
+        query.push(" AND time<").push_bind(until.saturating_add(60));
+    }
+    paging.keyset_desc(&mut query, "id");
+    let rows = tryr!(query.build_query_as::<AuditRow>().fetch_all(&st.db).await);
+    let mut page = crate::pagination::Page::new(rows, &paging, |r| r.id);
+    let pager = Pager::keyset(&uri.to_string(), &paging, &page);
+    page.items.iter_mut().for_each(AuditRow::prepare);
+    let now = chrono::Utc::now();
+    let ranges = [("Today", 0), ("Last 7 days", 6), ("Last 30 days", 29)].map(|(label, days)| {
+        let since = (now - chrono::Duration::days(days))
+            .format("%Y-%m-%dT00:00")
+            .to_string();
+        (label, filter_link("since", &since))
+    });
     render(AuditPage {
         base: Base::new(&st),
-        rows,
+        rows: page.items,
+        limit: paging.limit(),
+        filtered: q.filtered(),
+        ranges,
         q,
         pager,
     })

@@ -11,12 +11,21 @@
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="/admin/models">Models</a></li><li><span aria-current="page">{{ name }}</span></li></ol></nav>
 <h1>{{ name }}</h1>
+<div class="row">
+  <button type="button" class="ghost" data-copy="{{ name }}" aria-label="Copy Model name {{ name }}">Copy name</button>
+  <a href="{{ ledger_href }}">View Ledger Entries</a>
+  {% if !base.viewer %}<form class="inline" method="post" action="/admin/models/{{ id }}/delete" data-confirm="Delete Model {{ name }}? {% if base.simple %}Clients can then no longer use this name, unless a Route takes it.{% else %}Its Cards and their history are deleted too. Requests with this name then have no Price or Cost.{% endif %} You cannot undo this."><input type="hidden" name="expect" value="{{ name }}"><button class="danger">Delete Model</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
+</div>
 {% if base.simple %}<p class="muted">Pricing is off in Simple Mode.</p>{% else %}<p class="muted">Rates are dollars per million tokens. A change to a card adds a new Card Version. Old Ledger Entries keep the amounts they had.</p>{% endif %}
 
 <section class="panel" aria-labelledby="model-h">
   <h2 id="model-h">Model</h2>
-  <form method="post" action="/admin/models/{{ id }}" class="stack">
+  {% if base.viewer %}
+  <dl class="kv"><div><dt>Provider</dt><dd>{{ provider_name }}</dd></div><div><dt>Aliases</dt><dd>{% if aliases.is_empty() %}None{% else %}{{ aliases }}{% endif %}</dd></div></dl>
+  {% else %}
+  <form method="post" action="/admin/models/{{ id }}" class="stack"><input type="hidden" name="expect" value="{{ name }}">
     <div class="row fill">
+      <div class="field"><label for="m-name">Name</label><input id="m-name" name="name" value="{{ name }}" required autocomplete="off" spellcheck="false"></div>
       <div class="field"><label for="m-provider">Provider</label>{% call picker::entity("m-provider", "provider", provider_name.as_str(), "providers", provider_choices, "Choose a Provider", true) %}</div>
       <div class="field grow"><label for="m-aliases">Aliases</label>{% call picker::model("m-aliases", "aliases", aliases, "multi", "-", "", "", "m-aliases-help", "", false) %}</div>
       <button>Save Model</button>
@@ -24,6 +33,7 @@
     <p class="hint" id="m-aliases-help">Other names for this Model, for example 4o or gpt-4o-latest. Type a name and press Enter. Without JavaScript, enter comma-separated names.</p>
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>
+  {% endif %}
 </section>
 
 <section class="panel" id="models-dev" aria-labelledby="models-dev-h">
@@ -32,7 +42,10 @@
   <p><code>{{ d.provider }}/{{ d.model }}</code>{% if !d.doc.is_empty() %} - <a href="{{ d.doc }}" rel="noreferrer">Provider documentation</a>{% endif %}</p>
   <dl class="kv">{% for (label,value) in models_dev.rows %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
   {% else %}<p>Not in models.dev</p>{% endif %}
-  <form method="post" action="/admin/models/{{ id }}/models-dev" class="stack">
+  {% if base.viewer %}
+  <dl class="kv"><div><dt>Provider override</dt><dd>{% if models_dev.provider_override.is_empty() %}None{% else %}{{ models_dev.provider_override }}{% endif %}</dd></div><div><dt>Model override</dt><dd>{% if models_dev.model_override.is_empty() %}None{% else %}{{ models_dev.model_override }}{% endif %}</dd></div><div><dt>Pinned</dt><dd>{% if models_dev.pinned %}Yes{% else %}No{% endif %}</dd></div></dl>
+  {% else %}
+  <form method="post" action="/admin/models/{{ id }}/models-dev" class="stack"><input type="hidden" name="expect" value="{{ name }}">
     <div class="row fill">
       <div class="field"><label for="md-provider">models.dev Provider override</label>{% call picker::entity_text("md-provider", "models_dev_provider", models_dev.provider_override.as_str(), "models-dev-providers", "", "No override") %}</div>
       <div class="field grow"><label for="md-model">models.dev Model override</label>{% call picker::entity_text("md-model", "models_dev_model", models_dev.model_override.as_str(), "models-dev-models", "models_dev_provider", "No override") %}</div>
@@ -42,24 +55,32 @@
     <div class="form-error" role="alert" tabindex="-1"></div>
     <button>Save mapping and pin</button>
   </form>
+  {% endif %}
 </section>
 
 {% if !base.simple %}
 <section class="panel" id="cost" aria-labelledby="cost-h" tabindex="-1">
   <h2 id="cost-h">Cost Card{% if !has_cost %} <span class="tag warn">Unpriced</span>{% endif %}</h2>
   <p class="muted">What the Provider charges you.{% if !has_cost %} This Model has no Cost Card, so its requests are Unpriced and have no Price. Enter the rates to price new requests.{% endif %}</p>
-  <form method="post" action="/admin/models/{{ id }}/cost" class="stack" id="cost-form">
+  {% if base.viewer %}
+  {% if has_cost %}{% call rates_list(cost) %}{% endif %}
+  {% else %}
+  <form method="post" action="/admin/models/{{ id }}/cost" class="stack" id="cost-form"><input type="hidden" name="expect" value="{{ name }}">
     {% call f::rates_fields(cost, "cost", "Cost Card") %}
     <div class="form-error" role="alert" tabindex="-1"></div>
     <button>Save Cost Card</button>
   </form>
+  {% endif %}
 </section>
 
 <section class="panel" id="price" aria-labelledby="price-h" tabindex="-1">
   <h2 id="price-h">Price Card</h2>
   <p class="muted">What Users pay. Now: <strong>{{ price_desc }}</strong>.
   {% if let Some(p) = price_now %}Users pay {{ p }} per million tokens.{% else %}There is no Price until the Model has a Cost Card.{% endif %}</p>
-  <form method="post" action="/admin/models/{{ id }}/price" class="stack" data-modes>
+  {% if base.viewer %}
+  {% if price_mode == "rates" %}{% call rates_list(price_rates) %}{% endif %}
+  {% else %}
+  <form method="post" action="/admin/models/{{ id }}/price" class="stack" data-modes><input type="hidden" name="expect" value="{{ name }}">
     <fieldset class="choices">
       <legend>How to set the Price</legend>
       <div class="opt">
@@ -83,6 +104,7 @@
     <div class="form-error" role="alert" tabindex="-1"></div>
     <button>Save Price Card</button>
   </form>
+  {% endif %}
 </section>
 
 <section class="panel" id="team-prices" aria-labelledby="team-h" tabindex="-1">
@@ -90,14 +112,14 @@
   <p class="muted">A Team override replaces the Price Card for the Users of one Team.</p>
   <div class="scroll">
   <table class="cards-sm">
-    <thead><tr><th scope="col">Team</th><th scope="col">Price</th><th scope="col"><span class="vh">Actions</span></th></tr></thead>
+    <thead><tr><th scope="col">Team</th><th scope="col">Price</th>{% if !base.viewer %}<th scope="col"><span class="vh">Actions</span></th>{% endif %}</tr></thead>
     <tbody>
     {% for o in overrides %}
-    <tr id="override-{{ o.team_id }}"><th scope="row">{{ o.team }}</th><td data-label="Price">{{ o.desc }}</td><td><div class="actions">
-      <form class="inline" method="post" action="/admin/models/{{ id }}/team-price" data-confirm="Remove the override for Team {{ o.team }}? Its Users then pay the Model Price.">
+    <tr id="override-{{ o.team_id }}"><th scope="row">{{ o.team }}</th><td data-label="Price">{{ o.desc }}</td>{% if !base.viewer %}<td><div class="actions">
+      <form class="inline" method="post" action="/admin/models/{{ id }}/team-price" data-confirm="Remove the override for Team {{ o.team }}? Its Users then pay the Model Price."><input type="hidden" name="expect" value="{{ name }}">
         <input type="hidden" name="team_name" value="{{ o.team }}"><input type="hidden" name="mode" value="default">
         <button class="danger" aria-label="Remove the override for Team {{ o.team }}">Remove</button>
-      </form></div></td></tr>
+      </form></div></td>{% endif %}</tr>
     {% else %}
     <tr><td colspan="3" class="empty">No overrides. All Teams pay the Model Price.</td></tr>
     {% endfor %}
@@ -105,8 +127,9 @@
   </table>
   </div>
   {% let pager = self.override_pager %}{% include "pager.html" %}
+  {% if !base.viewer %}
   <h3 id="team-add-h">Add or change an override</h3>
-  <form method="post" action="/admin/models/{{ id }}/team-price" class="stack" data-modes aria-labelledby="team-add-h">
+  <form method="post" action="/admin/models/{{ id }}/team-price" class="stack" data-modes aria-labelledby="team-add-h"><input type="hidden" name="expect" value="{{ name }}">
     <div class="field"><label for="t-team">Team</label>{% call picker::entity("t-team", "team_name", "", "teams", team_choices, "Choose a Team", true) %}</div>
     <fieldset class="choices">
       <legend>How to set the Team Price</legend>
@@ -126,6 +149,7 @@
     <div class="form-error" role="alert" tabindex="-1"></div>
     <button>Save Team override</button>
   </form>
+  {% endif %}
 </section>
 
 <h2 id="history-h">Card history</h2>
@@ -135,7 +159,7 @@
   <tbody>
   {% for h in history %}
    <tr id="card-{{ h.id }}"><th scope="row">#{{ h.id }}</th><td data-label="Card">{{ h.kind }}</td><td data-label="Applies to">{{ h.scope }}</td>
-    <td data-label="Rates or Markup">{% if let Some(r) = h.rates %}{% call rates_list(r) %}{% else %}{{ h.desc }}{% endif %}</td>
+    <td data-label="Rates or Markup">{% if let Some(r) = h.rates %}{% call rates_list(r) %}{% if !r.batch_multiplier_bp.is_empty() || !r.tier_lines.is_empty() %}<details><summary>Batch and Context Tiers<span class="vh"> of Version {{ h.id }}</span></summary>{% if !r.batch_multiplier_bp.is_empty() %}<p>Batch multiplier: {{ r.batch_multiplier_bp }} basis points</p>{% endif %}{% for line in r.tier_lines %}<p>{{ line }}</p>{% endfor %}</details>{% endif %}{% else %}{{ h.desc }}{% endif %}</td>
      <td data-label="Added (UTC)"><time datetime="{{ h.created.iso }}">{{ h.created.short }}</time><p class="hint">Source: {{ h.source }}</p></td></tr>
   {% else %}
   <tr><td colspan="5" class="empty">No cards yet.</td></tr>
@@ -148,7 +172,7 @@
 {% endblock %}
 
 {% block scripts %}
-{% if !base.simple %}
+{% if !base.simple && !base.viewer %}
 <script>
 (() => {
   // MD-02: a mode option and its inputs belong together. Typing in an
@@ -167,7 +191,10 @@
     const ci = parseFloat(out.dataset.in), co = parseFloat(out.dataset.out), m = parseFloat(input.value);
     if (isNaN(ci)) { out.textContent = 'This Model has no Cost Card, so a Markup gives no Price yet.'; return; }
     if (isNaN(m)) { out.textContent = 'Cost Card rates plus this percentage.'; return; }
-    const f = v => '$' + (Math.round(v * (1 + m / 100) * 1e6) / 1e6).toFixed(2).replace(/(\.\d\d\d*?)0+$/, '$1');
+    // As the server: the percentage as whole basis points, then micro-dollars,
+    // shown with 2 to 6 decimals.
+    const bp = Math.sign(m) * Math.round(Math.abs(m) * 100);
+    const f = v => '$' + (Math.round(Math.round(v * 1e6) * (10000 + bp) / 10000) / 1e6).toFixed(6).replace(/(\.\d\d\d*?)0+$/, '$1');
     out.textContent = `Users pay Input ${f(ci)}, Output ${f(co)} per million tokens.`;
   };
   document.querySelectorAll('form[data-modes]').forEach(form => {

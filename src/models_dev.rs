@@ -480,23 +480,25 @@ async fn sync_cards(conn: &mut SqliteConnection, source: &str) -> Result<()> {
                 .await?;
         let Some(spec) = spec else { continue };
         let mut card: CardRates = serde_json::from_str(&spec)?;
+        let details: String =
+            sqlx::query_scalar("SELECT details FROM models_dev_models WHERE provider=? AND id=?")
+                .bind(provider)
+                .bind(model)
+                .fetch_one(&mut *conn)
+                .await?;
+        let upstream = serde_json::from_str::<ModelData>(&details)?.cost;
         // Use the actual Provider format for the 1h cache rule.
-        if row.get::<String, _>("kind").contains("anthropic") {
-            let details: String = sqlx::query_scalar(
-                "SELECT details FROM models_dev_models WHERE provider=? AND id=?",
-            )
-            .bind(provider)
-            .bind(model)
-            .fetch_one(&mut *conn)
-            .await?;
-            let details: ModelData = serde_json::from_str(&details)?;
-            if let Some(c) = details.cost {
-                card = cost_card(&c, true)?;
-            }
+        let anthropic = row.get::<String, _>("kind").contains("anthropic");
+        if anthropic && let Some(c) = &upstream {
+            card = cost_card(c, true)?;
         }
         let old: Option<String> = sqlx::query_scalar("SELECT spec FROM cards WHERE model_id=? AND kind='cost' AND team_id IS NULL ORDER BY id DESC LIMIT 1").bind(id).fetch_optional(&mut *conn).await?;
         if let Some(old) = &old {
-            card.batch_multiplier_bp = serde_json::from_str::<CardRates>(old)?.batch_multiplier_bp;
+            let old: CardRates = serde_json::from_str(old)?;
+            card.batch_multiplier_bp = old.batch_multiplier_bp;
+            if let Some(c) = &upstream {
+                keep_local(&old, &mut card, c, anthropic);
+            }
         }
         let spec = serde_json::to_string(&card)?;
         if old
@@ -523,6 +525,55 @@ async fn sync_cards(conn: &mut SqliteConnection, source: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep the local rates of the Token Classes that models.dev does not give,
+/// for the base rates and for each tier. It never gives image or Service unit
+/// rates.
+fn keep_local(old: &CardRates, new: &mut CardRates, cost: &Value, anthropic: bool) {
+    // A tier takes the rates that it does not give from the upstream base.
+    let keep = |to: &mut Rates, from: &Rates, tier: Option<&Value>| {
+        let given = |key: &str| cost.get(key).is_some() || tier.and_then(|t| t.get(key)).is_some();
+        if !given("cache_read") {
+            to.cache_read = from.cache_read;
+        }
+        if !given("cache_write") {
+            to.cache_write_5m = from.cache_write_5m;
+        }
+        // Without its own value, the 1h rate follows the 5m rate, or twice
+        // the input rate for the Anthropic format.
+        if !anthropic && !given("cache_write_1h") && !given("cache_write") {
+            to.cache_write_1h = from.cache_write_1h;
+        }
+        to.image_input = from.image_input;
+        to.image_output = from.image_output;
+        to.service_units = from.service_units;
+    };
+    keep(&mut new.base, &old.base, None);
+    let base = new.base;
+    for tier in &mut new.tiers {
+        let from = old
+            .tiers
+            .iter()
+            .find(|t| t.above_input_tokens == tier.above_input_tokens)
+            .map_or(base, |t| t.rates);
+        // The same source as `cost_card`: `tiers` wins over `context_over_200k`.
+        let upstream = cost
+            .get("tiers")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().rev().find(|v| {
+                    v["tier"]["type"] == "context"
+                        && v["tier"]["size"].as_i64() == Some(tier.above_input_tokens)
+                })
+            })
+            .or_else(|| {
+                (tier.above_input_tokens == 200_000)
+                    .then(|| cost.get("context_over_200k"))
+                    .flatten()
+            });
+        keep(&mut tier.rates, &from, upstream);
+    }
+}
+
 fn large_change(old: &CardRates, new: &CardRates) -> bool {
     let mut thresholds = vec![0];
     thresholds.extend(
@@ -546,6 +597,7 @@ fn large_change(old: &CardRates, new: &CardRates) -> bool {
             a.cache_write_1h,
             a.image_input,
             a.image_output,
+            a.service_units,
         ]
         .into_iter()
         .zip([
@@ -556,6 +608,7 @@ fn large_change(old: &CardRates, new: &CardRates) -> bool {
             b.cache_write_1h,
             b.image_input,
             b.image_output,
+            b.service_units,
         ])
         .any(|(a, b)| (a as i128 - b as i128).abs() * 2 > a as i128)
     })

@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct StoreForm {
+    pub new: Option<String>,
     pub name: String,
     pub kind: String,
     pub address: String,
@@ -231,11 +232,12 @@ impl StoreForm {
                     }
                     _ => return Err("Choose a service-account JSON key or the metadata server."),
                 }
+                // The same rule as browsing (secrets/adapters.rs).
                 if !get(&options, "project")
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 {
-                    return Err("Use letters, digits, underscores or hyphens for the GCP project.");
+                    return Err("Use letters, digits or hyphens for the GCP project.");
                 }
             }
             "bws" => {
@@ -306,6 +308,28 @@ impl StoreForm {
             refresh_secs: self.refresh_secs.unwrap_or(900),
         })
     }
+}
+
+/// The form field that a [`StoreForm::prepare`] message is about.
+pub(super) fn field_of(message: &str) -> Option<&'static str> {
+    [
+        ("Vault token or env", "vault_token"),
+        ("AppRole role ID", "vault_role_id"),
+        ("AppRole secret ID", "vault_secret_id"),
+        ("AWS access key ID", "aws_access_key"),
+        ("AWS secret access key", "aws_secret_key"),
+        ("valid AWS region", "aws_region"),
+        ("metadata server.", "allow_private"),
+        ("service-account JSON", "gcp_service_account"),
+        ("service-account JSON file", "gcp_service_account"),
+        ("GCP project", "gcp_project"),
+        ("access token", "bws_access_token"),
+        ("identity URL", "bws_identity_url"),
+        ("API URL", "bws_api_url"),
+    ]
+    .into_iter()
+    .find(|(part, _)| message.contains(part))
+    .map(|(_, field)| field)
 }
 
 pub(super) struct StoreView {
@@ -395,6 +419,15 @@ impl StoreView {
                 ..Default::default()
             },
         })
+    }
+    /// Unique element ids for each form on the page.
+    pub fn prefix(&self) -> String {
+        if self.new {
+            "st-new".into()
+        } else {
+            // Not `st-{name}`: a store may be named `new`.
+            format!("st-edit-{}", self.form.name)
+        }
     }
     pub fn refresh_secs(&self) -> i64 {
         self.form.refresh_secs.unwrap_or(900)

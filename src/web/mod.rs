@@ -7,7 +7,7 @@ mod views;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
@@ -21,7 +21,9 @@ use sha2::{Digest, Sha256};
 use crate::config::percent_to_bp;
 use crate::db::{self, LedgerFilter};
 use crate::pagination::{PageQuery, Pager};
-use crate::pricing::{CardRates, ContextTier, PriceSpec, Rates, parse_usd};
+use crate::pricing::{
+    CardRates, ContextTier, MAX_MARKUP_BP, MAX_RATE_MICROS, PriceSpec, Rates, parse_usd,
+};
 use crate::ratelimit::Limits;
 use crate::state::AppState;
 use views::*;
@@ -105,12 +107,14 @@ pub fn router(st: AppState) -> Router<AppState> {
         .route("/admin/keys/{id}/revoke", post(revoke_key))
         .route("/admin/models", get(models).post(create_model))
         .route("/admin/models/{id}", get(model_detail).post(update_model))
+        .route("/admin/models/{id}/delete", post(delete_model))
         .route("/admin/models/{id}/cost", post(set_cost))
         .route("/admin/models/{id}/price", post(set_price))
         .route("/admin/models/{id}/team-price", post(set_team_price))
         .route("/admin/settings/markup", post(set_settings))
         .route("/admin/ledger", get(ledger))
         .route("/admin/ledger/live", get(live::watch))
+        .route("/admin/ledger.csv", get(ledger_csv))
         .route("/admin/usage", get(usage))
         .route("/admin/search/models", get(search_models))
         .route("/admin/search/{kind}", get(pickers::search))
@@ -127,13 +131,14 @@ pub fn router(st: AppState) -> Router<AppState> {
         .merge(accounts::router())
         .merge(oidc::router())
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(account_name))
         .layer(axum::middleware::from_fn_with_state(
-            st,
+            st.clone(),
             accounts::authorize,
         ))
         .layer(axum::middleware::from_fn(accounts::read_body))
         .layer(axum::middleware::from_fn(same_origin))
-        .layer(axum::middleware::from_fn(htmx_redirect))
+        .layer(axum::middleware::from_fn_with_state(st, htmx_redirect))
         .layer(axum::middleware::from_fn(context))
 }
 
@@ -152,6 +157,7 @@ pub(crate) struct RequestCtx {
     /// navigation on error pages for visitors who are not logged in.
     pub session: bool,
     pub role: String,
+    pub username: String,
 }
 
 tokio::task_local! {
@@ -182,6 +188,7 @@ async fn context(req: Request, next: Next) -> Response {
         proxy_url: proxy_url(h),
         session: cookie(h, COOKIE).is_some(),
         role: String::new(),
+        username: String::new(),
     };
     let mut resp = CTX.scope(ctx, next.run(req)).await;
     if shown && resp.status() == StatusCode::OK {
@@ -193,6 +200,17 @@ async fn context(req: Request, next: Next) -> Response {
         );
     }
     resp
+}
+
+/// Adds the signed-in account to the context. It runs inside
+/// `accounts::authorize`, which puts the account in the request extensions.
+async fn account_name(req: Request, next: Next) -> Response {
+    let Some(account) = req.extensions().get::<crate::admin::Account>() else {
+        return next.run(req).await;
+    };
+    let mut context = ctx();
+    context.username = account.username.clone();
+    CTX.scope(context, next.run(req)).await
 }
 
 /// The Proxy base URL from `X-Forwarded-Proto`, `X-Forwarded-Host` and
@@ -320,7 +338,7 @@ pub(crate) fn saved(path: &str, message: &str) -> Response {
 pub(crate) struct Form<T>(pub T);
 
 /// Comma-separated list fields that also arrive as repeated fields.
-pub(crate) const MULTI_FIELDS: &[&str] = &["aliases", "allowed_models", "fallbacks"];
+pub(crate) const MULTI_FIELDS: &[&str] = &["aliases", "allowed_models", "fallbacks", "mcp_allow"];
 
 /// Join the repeated values of [`MULTI_FIELDS`] into the first one, in order.
 pub(crate) fn join_multi(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -363,6 +381,20 @@ where
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
+        // A script can post an action without a body and without a
+        // Content-Type. That is a form with no fields. A chunked request has
+        // no Content-Length, so only the body itself shows that it is empty.
+        if req.method() == axum::http::Method::POST
+            && !req.headers().contains_key(header::CONTENT_TYPE)
+        {
+            let body = axum::body::Bytes::from_request(req, st)
+                .await
+                .map_err(|e| incomplete(e.status()))?;
+            return match serde_urlencoded::from_str::<T>("") {
+                Ok(v) if body.is_empty() => Ok(Form(v)),
+                _ => Err(incomplete(StatusCode::UNSUPPORTED_MEDIA_TYPE)),
+            };
+        }
         if req.method() == axum::http::Method::GET || !form_body {
             return match axum::Form::<T>::from_request(req, st).await {
                 Ok(axum::Form(v)) => Ok(Form(v)),
@@ -395,6 +427,90 @@ where
     }
 }
 
+/// `axum::extract::Query` with a plain-language error page. The dashboard
+/// modules get it through `use super::*`.
+pub(crate) struct Query<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for Query<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &S) -> Result<Self, Self::Rejection> {
+        match axum::extract::Query::<T>::from_request_parts(parts, st).await {
+            Ok(q) => Ok(Query(q.0)),
+            Err(e) => {
+                tracing::warn!(error = %e, "dashboard query rejected");
+                Err(page_error_with(
+                    e.status(),
+                    "This page address is not valid.",
+                    "A value in the address is not correct. Open the page again and set the filters there.",
+                    (parts.uri.path(), "Open the page without these values"),
+                ))
+            }
+        }
+    }
+}
+
+/// A local dashboard address that sign-in may redirect to.
+fn safe_next(next: &str) -> Option<&str> {
+    let rest = next.strip_prefix("/admin")?;
+    let ours = rest.is_empty() || rest.starts_with(['/', '?', '#']);
+    let plain = next.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    let auth = rest.starts_with("/login") || rest.starts_with("/logout");
+    (ours && plain && !auth && !next.contains("//") && next.len() <= 2000).then_some(next)
+}
+
+/// `path` with the list parameters of the same-origin Referer, when that is
+/// the same page, and `#fragment` when it is not empty. For redirects after a
+/// save, so that the Operator returns to the same place in a list.
+pub(crate) fn back_to(headers: &HeaderMap, path: &str, fragment: &str) -> String {
+    let mut out = path.to_owned();
+    if let Some(url) = referer_path(headers)
+        .and_then(|p| reqwest::Url::parse(&format!("http://local{p}")).ok())
+        .filter(|u| u.path() == path)
+    {
+        let mut kept = url.clone();
+        kept.set_query(None);
+        kept.query_pairs_mut()
+            .extend_pairs(url.query_pairs().filter(|(k, _)| {
+                matches!(
+                    k.as_ref(),
+                    "q" | "page"
+                        | "after"
+                        | "before"
+                        | "limit"
+                        | "team"
+                        | "user"
+                        | "user_id"
+                        | "revoked_after"
+                        | "revoked_before"
+                        | "overrides_after"
+                        | "overrides_before"
+                        | "pool_page"
+                        | "pool_provider"
+                        | "deployments_page"
+                        | "deployments_route"
+                        | "added"
+                        | "created"
+                        | "range"
+                        | "group"
+                        | "sort"
+                        | "direction"
+                )
+            }));
+        if let Some(query) = kept.query().filter(|q| !q.is_empty()) {
+            out = format!("{out}?{query}");
+        }
+    }
+    if !fragment.is_empty() {
+        out = format!("{out}#{fragment}");
+    }
+    out
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -411,7 +527,24 @@ fn referer_path(h: &HeaderMap) -> Option<String> {
         return None;
     }
     let pq = uri.path_and_query()?.as_str();
-    pq.starts_with("/admin").then(|| pq.to_owned())
+    (pq == "/setup" || pq.starts_with("/admin")).then(|| pq.to_owned())
+}
+
+/// The page frame of an error page. Errors are rendered outside the
+/// authorization layer, so read the account of the session again. This keeps
+/// the role and Simple Mode in the header.
+async fn error_base(st: &AppState, session: Option<String>) -> Base {
+    let mut base = Base::anonymous();
+    if let Some(token) = session
+        && let Ok(Some(account)) = crate::admin::session(&st.db, &token).await
+    {
+        base.owner = account.role == "owner";
+        base.viewer = account.role == "viewer";
+        base.simple = st.settings().mode == "simple";
+        base.logged_in = true;
+        base.username = account.username;
+    }
+    base
 }
 
 fn render_user_error(
@@ -419,6 +552,7 @@ fn render_user_error(
     err: UserError,
     htmx: bool,
     referer: Option<String>,
+    base: Base,
 ) -> Response {
     if htmx {
         return (
@@ -426,6 +560,8 @@ fn render_user_error(
             [
                 ("hx-retarget", "find .form-error"),
                 ("hx-reswap", "innerHTML"),
+                // An element with hx-select must still get the message.
+                ("hx-reselect", "p"),
             ],
             Html(match &err.field {
                 Some(f) => format!("<p data-field=\"{}\">{}</p>", esc(f), esc(&err.message)),
@@ -434,7 +570,6 @@ fn render_user_error(
         )
             .into_response();
     }
-    let base = Base::anonymous();
     let heading = err.heading.unwrap_or_else(|| {
         match status {
             StatusCode::NOT_FOUND => "Page not found",
@@ -468,7 +603,16 @@ fn render_user_error(
 ///   instead, so that the browser navigates (cookies are kept);
 /// - a [`UserError`] becomes a fragment for the form's `.form-error` slot
 ///   (htmx) or the full error page (plain).
-async fn htmx_redirect(req: Request, next: Next) -> Response {
+async fn htmx_redirect(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let session = session_cookie(req.headers());
+    let get = req.method() == axum::http::Method::GET;
+    // A page load, not a script or API client.
+    let navigation = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    let requested = req.uri().path_and_query().map(|pq| pq.as_str().to_owned());
     let htmx = req.headers().contains_key("hx-request");
     let referer = referer_path(req.headers());
     // The page that sent the htmx request, without its #fragment.
@@ -480,8 +624,34 @@ async fn htmx_redirect(req: Request, next: Next) -> Response {
         .and_then(|u| u.path_and_query().map(|pq| pq.as_str().to_owned()))
         .or_else(|| referer.clone());
     let mut resp = next.run(req).await;
+    // Sign-in returns to the page that needed it. An htmx request asks for a
+    // fragment, so keep the page that sent it.
+    let from = if htmx {
+        current.as_deref()
+    } else {
+        requested.as_deref().filter(|_| navigation)
+    };
+    if get
+        && resp.status().is_redirection()
+        && resp
+            .headers()
+            .get(header::LOCATION)
+            .is_some_and(|v| v == "/admin/login")
+        && let Some(to) = from.and_then(safe_next).filter(|to| *to != "/admin")
+        && let Ok(location) = HeaderValue::from_str(&crate::pagination::link(
+            "/admin/login",
+            &[("next", Some(to.into()))],
+        ))
+    {
+        resp.headers_mut().insert(header::LOCATION, location);
+    }
     if let Some(err) = resp.extensions_mut().remove::<UserError>() {
-        let mut out = render_user_error(resp.status(), err, htmx, referer);
+        let base = if htmx {
+            Base::anonymous()
+        } else {
+            error_base(&st, session).await
+        };
+        let mut out = render_user_error(resp.status(), err, htmx, referer, base);
         out.headers_mut().extend(std::mem::take(resp.headers_mut()));
         return out;
     }
@@ -626,12 +796,20 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-async fn login_page(State(st): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct LoginQ {
+    #[serde(default)]
+    next: String,
+}
+
+async fn login_page(State(st): State<AppState>, Query(q): Query<LoginQ>) -> Response {
     if !tryr!(crate::admin::configured(&st.db).await) {
         return Redirect::to("/setup").into_response();
     }
     render(LoginPage {
         base: Base::anonymous(),
+        username: "admin".into(),
+        next: safe_next(&q.next).unwrap_or_default().into(),
         error: None,
         sso: tryr!(oidc::label(&st).await),
     })
@@ -642,6 +820,8 @@ struct LoginForm {
     #[serde(default)]
     username: String,
     password: String,
+    #[serde(default)]
+    next: String,
 }
 
 async fn login(
@@ -700,6 +880,8 @@ async fn login(
     if !crate::settings::verify_password(&f.password, hash) || !local {
         let mut r = render(LoginPage {
             base: Base::anonymous(),
+            username: username.into(),
+            next: safe_next(&f.next).unwrap_or_default().into(),
             error: Some("Incorrect username or password. Try again.".into()),
             sso: tryr!(oidc::label(&st).await),
         });
@@ -708,7 +890,11 @@ async fn login(
     }
     let account = account.expect("verified account");
     let cookie = tryr!(start_session(&st, &account).await);
-    let mut response = ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
+    let mut response = (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(safe_next(&f.next).unwrap_or("/admin")),
+    )
+        .into_response();
     response.extensions_mut().insert(account);
     response
 }
@@ -783,6 +969,17 @@ struct BudgetWindowForm {
     budget_days: Option<String>,
 }
 impl BudgetWindowForm {
+    fn checked(&self) -> Result<(&str, i64), Response> {
+        self.parse().map_err(|e| {
+            let text = e.to_string();
+            let field = if text.contains("days") {
+                "budget_days"
+            } else {
+                "budget_window"
+            };
+            field_error(field, text)
+        })
+    }
     fn parse(&self) -> anyhow::Result<(&str, i64)> {
         let kind = self
             .budget_window
@@ -832,7 +1029,10 @@ async fn set_budget(
 /// A Budget in USD: blank for no Budget, else 0 or more.
 fn opt_budget(s: &str) -> Result<Option<i64>, Response> {
     match opt_usd(s)? {
-        Some(v) if v < 0 => Err(bad("A Budget must be 0 or more, or blank for no Budget.")),
+        Some(v) if v < 0 => Err(field_error(
+            "budget_usd",
+            "A Budget must be 0 or more, or blank for no Budget.",
+        )),
         v => Ok(v),
     }
 }
@@ -842,18 +1042,57 @@ fn opt_usd(s: &str) -> Result<Option<i64>, Response> {
         return Ok(None);
     }
     parse_usd(s).map(Some).ok_or_else(|| {
-        bad(format!(
-            "{s} is not a dollar amount. Use digits and a dot, for example 12.50."
-        ))
+        field_error(
+            "budget_usd",
+            format!("{s} is not a dollar amount. Use digits and a dot, for example 12.50."),
+        )
     })
 }
 
-fn percent(s: &str) -> Result<i64, Response> {
-    s.trim().parse::<f64>().map(percent_to_bp).map_err(|_| {
-        bad(format!(
-            "Enter the percentage as a number, for example 20. \"{s}\" is not a number."
-        ))
-    })
+/// A Markup in percent as basis points, within the range that cannot
+/// overflow a derived rate.
+fn percent(field: &str, s: &str) -> Result<i64, Response> {
+    let Some(p) = s.trim().parse::<f64>().ok().filter(|p| p.is_finite()) else {
+        return Err(field_error(
+            field,
+            format!("Enter the Markup as a number, for example 20. \"{s}\" is not a number."),
+        ));
+    };
+    let bp = percent_to_bp(p);
+    if bp < -10_000 {
+        return Err(field_error(
+            field,
+            "A Markup below -100% gives a negative Price. Enter -100 or more.",
+        ));
+    }
+    if bp > MAX_MARKUP_BP {
+        return Err(field_error(field, "Enter a Markup of 1,000,000% or less."));
+    }
+    Ok(bp)
+}
+
+/// Forms that hide money in Simple Mode send the mode that drew them, so a
+/// form from the other mode cannot clear Budgets and Rate Limits.
+fn same_mode(st: &AppState, rendered: Option<&str>) -> Result<(), Response> {
+    let now = if st.settings().mode == "simple" {
+        "simple"
+    } else {
+        "full"
+    };
+    match rendered {
+        Some(mode) if mode != now => Err(bad(
+            "The dashboard mode changed after you opened this page. Reload the page and enter the change again.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn parse_period(value: Option<&str>, monthly: bool) -> Result<String, Response> {
+    period_field(value, monthly).map_err(|e| field_error("budget_period", e))
+}
+
+fn expiry(value: &str) -> Result<Option<i64>, Response> {
+    parse_expiry(value).map_err(|e| field_error("expires_at", e))
 }
 
 fn csv(s: &str) -> Vec<String> {
@@ -874,7 +1113,7 @@ struct LimitsForm {
 
 impl LimitsForm {
     fn parse(&self) -> Result<Limits, Response> {
-        let limit = |s: &str| {
+        let limit = |field: &str, s: &str| {
             let s = s.trim();
             if s.is_empty() {
                 return Ok(None);
@@ -884,12 +1123,15 @@ impl LimitsForm {
                 .filter(|&n| n >= 0)
                 .map(Some)
                 .ok_or_else(|| {
-                    bad("Rate Limits must be whole numbers of 0 or more, or blank for unlimited.")
+                    field_error(
+                        field,
+                        "Rate Limits must be whole numbers of 0 or more, or blank for unlimited.",
+                    )
                 })
         };
         Ok(Limits {
-            rpm: limit(&self.rpm_limit)?,
-            tpm: limit(&self.tpm_limit)?,
+            rpm: limit("rpm_limit", &self.rpm_limit)?,
+            tpm: limit("tpm_limit", &self.tpm_limit)?,
         })
     }
 }
@@ -903,7 +1145,8 @@ struct RangeQ {
 
 async fn overview(_: Admin, State(st): State<AppState>, Query(q): Query<RangeQ>) -> Response {
     let range = Range::parse(q.range.as_deref());
-    let since = range.since();
+    let now = db::now_s();
+    let since = range.since(now);
     let totals = tryr!(db::totals_since(&st.db, since).await);
     let series = tryr!(db::series(&st.db, since, range.bucket()).await);
     let by_model = tryr!(db::by_model(&st.db, since).await);
@@ -959,6 +1202,7 @@ async fn overview(_: Admin, State(st): State<AppState>, Query(q): Query<RangeQ>)
             unpriced,
             estimated,
             setup,
+            now,
         },
     );
     let (attempts, retried): (i64, i64) = tryr!(
@@ -1013,8 +1257,16 @@ struct UsagePage {
     limit: i64,
     model: String,
     sort_options: Vec<(&'static str, &'static str)>,
-    headers: Vec<(&'static str, String)>,
-    money_headers: Vec<(&'static str, String)>,
+    headers: Vec<UsageHeader>,
+}
+
+/// One sortable column of the Usage table.
+struct UsageHeader {
+    label: &'static str,
+    href: String,
+    numeric: bool,
+    /// The `aria-sort` value of the sorted column, else empty.
+    order: &'static str,
 }
 
 async fn usage(
@@ -1052,10 +1304,11 @@ async fn usage(
         .iter()
         .find_map(|(_, column)| (*column == requested_sort).then_some(*column))
         .unwrap_or("requests");
+    let since = Range::parse(Some(range)).since(db::now_s());
     let mut rows = tryr!(
         db::usage_page(
             &st.db,
-            Range::parse(Some(range)).since(),
+            since,
             group,
             sort,
             q.direction.as_deref() == Some("asc"),
@@ -1066,15 +1319,20 @@ async fn usage(
     );
     let pager = Pager::offset(&uri.to_string(), &q.page, rows.len());
     rows.truncate(q.page.limit() as usize);
-    let header = |(label, column): (&'static str, &str)| {
-        let direction = if sort == column && q.direction.as_deref() != Some("asc") {
-            "asc"
-        } else {
-            "desc"
+    let ascending = q.direction.as_deref() == Some("asc");
+    let header = |&(label, column): &(&'static str, &str)| {
+        // Names start A to Z, numbers start with the largest.
+        let numeric = column != "key";
+        let sorted = sort == column;
+        let direction = match (sorted, ascending) {
+            (true, true) => "desc",
+            (true, false) => "asc",
+            (false, _) if numeric => "desc",
+            (false, _) => "asc",
         };
-        (
+        UsageHeader {
             label,
-            crate::pagination::link(
+            href: crate::pagination::link(
                 &uri.to_string(),
                 &[
                     ("page", None),
@@ -1082,12 +1340,37 @@ async fn usage(
                     ("direction", Some(direction.into())),
                 ],
             ),
-        )
+            numeric,
+            order: match (sorted, ascending) {
+                (false, _) => "",
+                (true, true) => "ascending",
+                (true, false) => "descending",
+            },
+        }
     };
+    let headers = columns.iter().map(header).collect();
+    let group_name = match group {
+        "user" | "team" | "provider" => group,
+        _ => "model",
+    };
+    let from = day(since);
     render(UsagePage {
         base,
         pager,
-        rows: rows.iter().map(GroupView::new).collect(),
+        rows: rows
+            .iter()
+            .map(|g| {
+                let mut row = GroupView::new(g);
+                row.href = ledger_href(group_name, &g.key, &from);
+                // A Model row replaces the Model filter; the others keep it.
+                if group_name != "model" {
+                    row.href = row
+                        .href
+                        .map(|h| crate::pagination::link(&h, &[("model", model.clone())]));
+                }
+                row
+            })
+            .collect(),
         group: group.into(),
         range: range.into(),
         sort: sort.into(),
@@ -1098,8 +1381,7 @@ async fn usage(
         },
         limit: q.page.limit(),
         model: model.unwrap_or_default(),
-        headers: columns.iter().take(6).copied().map(header).collect(),
-        money_headers: columns.iter().skip(6).copied().map(header).collect(),
+        headers,
         sort_options: columns,
     })
 }
@@ -1112,6 +1394,7 @@ struct ListQ {
     page: PageQuery,
     team: Option<i64>,
     user: Option<String>,
+    user_id: Option<i64>,
     revoked_after: Option<i64>,
     revoked_before: Option<i64>,
     overrides_after: Option<i64>,
@@ -1182,10 +1465,14 @@ async fn search_models(
         provider,
         state: st.clone(),
     };
-    let hits = st
+    let mut hits = st
         .model_sources
         .search(&ctx, &text, limit, only.as_deref())
         .await;
+    if st.settings().mode == "simple" {
+        // Simple Mode shows no money.
+        hits.iter_mut().for_each(|h| h.price = None);
+    }
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1229,8 +1516,26 @@ async fn search_models(
     r
 }
 
+/// The list that a form was sent from, and its parameters.
+fn list_context(headers: &HeaderMap, path: &str) -> (String, ListQ) {
+    let back = back_to(headers, path, "");
+    let q = back
+        .parse()
+        .ok()
+        .and_then(|uri| axum::extract::Query::<ListQ>::try_from_uri(&uri).ok())
+        .map(|q| q.0)
+        .unwrap_or_default();
+    (back, q)
+}
+
+/// `back` without its cursor, for a removal that left the page empty.
+fn first_page(back: &str) -> String {
+    crate::pagination::link(back, &[("after", None), ("before", None)])
+}
+
 async fn chosen_id(
     st: &AppState,
+    field: &str,
     kind: &str,
     value: &str,
     optional: bool,
@@ -1243,11 +1548,14 @@ async fn chosen_id(
         .await
         .map_err(internal)?;
     id.map(Some).ok_or_else(|| {
-        bad(format!(
-            "No {} matches this name. Enter an exact name from the {} page.",
-            if kind == "teams" { "Team" } else { "User" },
-            if kind == "teams" { "Teams" } else { "Users" }
-        ))
+        field_error(
+            field,
+            format!(
+                "No {} matches this name. Enter an exact name from the {} page.",
+                if kind == "teams" { "Team" } else { "User" },
+                if kind == "teams" { "Teams" } else { "Users" }
+            ),
+        )
     })
 }
 
@@ -1262,16 +1570,25 @@ async fn users(
     for user in &mut page.users {
         user.budget_view =
             tryr!(views::BudgetView::load(&st, crate::budgets::Subject::User(user.id)).await);
-        user.used = user.budget_view.used.clone();
-        user.over = user.budget_view.over;
+    }
+    if let Some(id) = q.team {
+        page.filter_team = tryr!(team_name(&st, id).await);
     }
     page.team_choices = tryr!(db::small_choices(&st.db, "teams").await);
     page.pager = Pager::keyset(&uri.to_string(), &q.page, &users);
     render(page)
 }
 
+async fn team_name(st: &AppState, id: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT name FROM teams WHERE id=?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+}
+
 #[derive(Deserialize)]
 struct UserForm {
+    rendered_mode: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -1288,15 +1605,26 @@ struct UserForm {
     limits: LimitsForm,
 }
 
-async fn create_user(_: Admin, State(st): State<AppState>, Form(f): Form<UserForm>) -> Response {
-    let window = tryform!(f.window.parse());
-    let period = tryform!(period_field(
-        f.budget_period.as_deref(),
-        f.monthly.is_some()
-    ));
+async fn create_user(
+    _: Admin,
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<UserForm>,
+) -> Response {
+    if let Err(r) = same_mode(&st, f.rendered_mode.as_deref()) {
+        return r;
+    }
+    let window = match f.window.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(f.budget_period.as_deref(), f.monthly.is_some()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let name = f.name.trim();
     if name.is_empty() {
-        return bad("A User needs a name.");
+        return field_error("name", "A User needs a name.");
     }
     let budget = match opt_budget(&f.budget_usd) {
         Ok(b) => b,
@@ -1308,6 +1636,7 @@ async fn create_user(_: Admin, State(st): State<AppState>, Form(f): Form<UserFor
     };
     let team = match chosen_id(
         &st,
+        "team_name",
         "teams",
         f.team_name.as_deref().unwrap_or(&f.team_id),
         true,
@@ -1325,27 +1654,42 @@ async fn create_user(_: Admin, State(st): State<AppState>, Form(f): Form<UserFor
             Ok(id) => id,
             Err(e) => {
                 if is_unique_violation(&e) {
-                    return bad(format!("A User named {name} already exists."));
+                    return field_error("name", format!("A User named {name} already exists."));
                 }
                 return internal(e);
             }
         };
     tryr!(set_budget(&st, "users", id, budget, &period, window).await);
-    saved("/admin/users", &format!("User {name} added."))
+    // Show a list that holds the new row.
+    let (back, q) = list_context(&headers, "/admin/users");
+    let page = tryr!(db::users_page(&st.db, &q.page, q.team).await);
+    let to = if page.items.iter().any(|u| u.id == id) {
+        format!("{back}#u{id}")
+    } else {
+        format!("/admin/users?after={}#u{id}", id - 1)
+    };
+    saved(&to, &format!("User {name} added."))
 }
 
 async fn update_user(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<UserForm>,
 ) -> Response {
+    if let Err(r) = same_mode(&st, f.rendered_mode.as_deref()) {
+        return r;
+    }
     let simple = st.settings().mode == "simple";
-    let window = tryform!(f.window.parse());
-    let period = tryform!(period_field(
-        f.budget_period.as_deref(),
-        f.monthly.is_some()
-    ));
+    let window = match f.window.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(f.budget_period.as_deref(), f.monthly.is_some()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     // Simple Mode hides Budgets and Rate Limits; keep the stored values.
     let money = if simple {
         None
@@ -1362,6 +1706,7 @@ async fn update_user(
     };
     let team = match chosen_id(
         &st,
+        "team_name",
         "teams",
         f.team_name.as_deref().unwrap_or(&f.team_id),
         true,
@@ -1384,7 +1729,7 @@ async fn update_user(
     {
         let e = anyhow::Error::from(e);
         if is_unique_violation(&e) {
-            return bad(format!("A User named {name} already exists."));
+            return field_error("name", format!("A User named {name} already exists."));
         }
         return internal(e);
     }
@@ -1413,13 +1758,32 @@ async fn update_user(
             .await
         );
     }
+    // The Team's rule sets now apply to each key of this User.
+    if team.is_some() {
+        let keys: Vec<i64> = tryr!(
+            sqlx::query_scalar(
+                "SELECT id FROM virtual_keys WHERE user_id=? AND revoked_at IS NULL"
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+        );
+        for key in keys {
+            if tryr!(guardrails::rule_limit_exceeded(&mut tx, team, Some(key)).await) {
+                return field_error("team_name", guardrails::RULE_LIMIT_MESSAGE);
+            }
+        }
+    }
     tryr!(tx.commit().await);
     let label = if name.is_empty() {
         "User saved.".to_owned()
     } else {
         format!("User {name} saved.")
     };
-    saved(&format!("/admin/users#u{id}"), &label)
+    saved(
+        &back_to(&headers, "/admin/users", &format!("u{id}")),
+        &label,
+    )
 }
 
 // ------------------------------------------------------------------ teams
@@ -1443,6 +1807,7 @@ async fn teams(
 
 #[derive(Deserialize)]
 struct NameForm {
+    rendered_mode: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -1453,21 +1818,30 @@ struct NameForm {
 }
 
 async fn create_team(_: Admin, State(st): State<AppState>, Form(f): Form<NameForm>) -> Response {
-    let window = tryform!(f.window.parse());
-    let period = tryform!(period_field(f.budget_period.as_deref(), false));
+    if let Err(r) = same_mode(&st, f.rendered_mode.as_deref()) {
+        return r;
+    }
+    let window = match f.window.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(f.budget_period.as_deref(), false) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let budget = match opt_budget(&f.budget_usd) {
         Ok(b) => b,
         Err(r) => return r,
     };
     let name = f.name.trim();
     if name.is_empty() {
-        return bad("A Team needs a name.");
+        return field_error("name", "A Team needs a name.");
     }
     let id = match db::create_team(&st.db, name).await {
         Ok(id) => id,
         Err(e) => {
             if is_unique_violation(&e) {
-                return bad(format!("A Team named {name} already exists."));
+                return field_error("name", format!("A Team named {name} already exists."));
             }
             return internal(e);
         }
@@ -1482,17 +1856,27 @@ async fn rename_team(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<NameForm>,
 ) -> Response {
-    let window = tryform!(f.window.parse());
-    let period = tryform!(period_field(f.budget_period.as_deref(), false));
+    if let Err(r) = same_mode(&st, f.rendered_mode.as_deref()) {
+        return r;
+    }
+    let window = match f.window.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(f.budget_period.as_deref(), false) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let budget = match opt_budget(&f.budget_usd) {
         Ok(b) => b,
         Err(r) => return r,
     };
     let name = f.name.trim();
     if name.is_empty() {
-        return bad("A Team needs a name.");
+        return field_error("name", "A Team needs a name.");
     }
     if let Err(e) = sqlx::query("UPDATE teams SET name=? WHERE id=?")
         .bind(name)
@@ -1502,7 +1886,7 @@ async fn rename_team(
     {
         let e = anyhow::Error::from(e);
         if is_unique_violation(&e) {
-            return bad(format!("A Team named {name} already exists."));
+            return field_error("name", format!("A Team named {name} already exists."));
         }
         return internal(e);
     }
@@ -1512,12 +1896,44 @@ async fn rename_team(
     }
     tryr!(st.reload_catalog().await);
     saved(
-        &format!("/admin/teams#t{id}"),
+        &back_to(&headers, "/admin/teams", &format!("t{id}")),
         &format!("Team {name} saved."),
     )
 }
 
-async fn delete_team(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+/// The first Route with a request rule for this Team.
+async fn route_for_team(st: &AppState, team: i64) -> anyhow::Result<Option<String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, rules FROM routes ORDER BY name")
+            .fetch_all(&st.db)
+            .await?;
+    for (name, raw) in rows {
+        let rules: Vec<crate::route_rules::Rule> = serde_json::from_str(&raw)?;
+        if rules.iter().any(|r| r.conditions.team_id == Some(team)) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+async fn delete_team(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let batch: bool = tryr!(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM batch_jobs WHERE team_id=?)")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await
+    );
+    // A Team id can be used again, and a rule would then apply to the new Team.
+    if let Some(route) = tryr!(route_for_team(&st, id).await) {
+        return bad(format!(
+            "A request rule of Route {route} uses this Team. Change that rule first."
+        ));
+    }
     let (users, used): (i64, bool) = tryr!(
         sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM users WHERE team_id=?1), \
@@ -1535,6 +1951,11 @@ async fn delete_team(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) 
             "This Team has price overrides or Ledger Entries, so it stays for the records. Rename it instead.",
         );
     }
+    if batch {
+        return bad(
+            "Batch jobs refer to this Team, so it stays for the records. Rename it instead.",
+        );
+    }
     let name: Option<String> = tryr!(
         sqlx::query_scalar("DELETE FROM teams WHERE id=? RETURNING name")
             .bind(id)
@@ -1542,20 +1963,37 @@ async fn delete_team(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) 
             .await
     );
     match name {
-        Some(name) => saved("/admin/teams", &format!("Team {name} deleted.")),
+        Some(name) => {
+            let (mut back, q) = list_context(&headers, "/admin/teams");
+            if tryr!(db::teams_page(&st.db, &q.page).await)
+                .items
+                .is_empty()
+            {
+                back = first_page(&back);
+            }
+            saved(&back, &format!("Team {name} deleted."))
+        }
         None => bad("Team not found. Reload the page."),
     }
 }
 
 // ------------------------------------------------------------------- keys
 
-async fn keys_page(st: &AppState, new_key: Option<String>, q: ListQ, uri: &str) -> Response {
-    let filter = match q.user.as_deref() {
-        Some(v) if !v.is_empty() => match chosen_id(st, "users", v, false, false).await {
-            Ok(id) => id,
-            Err(r) => return r,
-        },
-        _ => None,
+/// The User filter of the key list: `user_id` is an ID, `user` is a name.
+async fn key_filter(st: &AppState, q: &ListQ) -> Result<Option<i64>, Response> {
+    if q.user_id.is_some() {
+        return Ok(q.user_id);
+    }
+    match q.user.as_deref() {
+        Some(v) if !v.is_empty() => chosen_id(st, "user", "users", v, false, true).await,
+        _ => Ok(None),
+    }
+}
+
+async fn keys_page(st: &AppState, q: ListQ, uri: &str) -> Response {
+    let filter = match key_filter(st, &q).await {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     let active = tryr!(db::keys_page(&st.db, &q.page, filter, false).await);
     let revoked_q = PageQuery {
@@ -1590,7 +2028,7 @@ async fn keys_page(st: &AppState, new_key: Option<String>, q: ListQ, uri: &str) 
         Base::new(st),
         KeysData {
             keys: &keys,
-            new_key,
+            new_key: None,
         },
     );
     page.pager = pager;
@@ -1604,6 +2042,13 @@ async fn keys_page(st: &AppState, new_key: Option<String>, q: ListQ, uri: &str) 
                 .fetch_one(&st.db)
                 .await
         );
+        key.unavailable = key
+            .provider_names
+            .split(", ")
+            .filter(|n| !n.is_empty())
+            .filter(|n| !st.router_table().providers.iter().any(|p| p.name == *n))
+            .map(str::to_owned)
+            .collect();
         key.expired = expires.is_some_and(|t| t <= db::now_s());
         key.expires = expires
             .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
@@ -1612,8 +2057,10 @@ async fn keys_page(st: &AppState, new_key: Option<String>, q: ListQ, uri: &str) 
     }
     page.provider_choices = tryr!(db::small_choices(&st.db, "providers").await);
     page.user_choices = tryr!(db::small_choices(&st.db, "users").await);
+    page.revoked_total = tryr!(db::revoked_key_count(&st.db, &q.page.q, filter).await);
     page.revoked_pager = revoked_pager;
     page.pager.label = "Active key pages".into();
+    page.pager.search_label = "Search by label, User or key prefix";
     page.revoked_pager.label = "Revoked key pages".into();
     page.revoked_open = q.revoked_after.is_some() || q.revoked_before.is_some();
     page.filter_user = match filter {
@@ -1639,24 +2086,33 @@ async fn keys(
     OriginalUri(uri): OriginalUri,
     Query(q): Query<ListQ>,
 ) -> Response {
-    keys_page(&st, None, q, &uri.to_string()).await
+    keys_page(&st, q, &uri.to_string()).await
 }
 
 /// Checks Allowed models: each name must be a Route, a catalog Model (or
-/// alias), or `provider/model` with a known Provider.
-fn validate_allowed_models(st: &AppState, names: &[String]) -> Result<(), Response> {
+/// alias), or `provider/model` with a known Provider. Names that the key
+/// already `stored` stay valid.
+fn validate_allowed_models(
+    st: &AppState,
+    names: &[String],
+    stored: &[String],
+) -> Result<(), Response> {
     let table = st.router_table();
     let catalog = st.catalog();
     for name in names {
-        let known = table.routes.iter().any(|r| &r.name == name)
+        let known = stored.contains(name)
+            || table.routes.iter().any(|r| &r.name == name)
             || catalog.resolve(name).is_some()
             || name
                 .split_once('/')
                 .is_some_and(|(p, m)| !m.is_empty() && table.providers.iter().any(|x| x.name == p));
         if !known {
-            return Err(bad(format!(
-                "Unknown model: {name}. Use a Model name, a Route name, or provider/model."
-            )));
+            return Err(field_error(
+                "allowed_models",
+                format!(
+                    "Unknown model: {name}. Use a Model name, a Route name, or provider/model."
+                ),
+            ));
         }
     }
     Ok(())
@@ -1676,6 +2132,7 @@ struct KeyForm {
 async fn create_key(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let access: Vec<String> = pairs
@@ -1683,7 +2140,7 @@ async fn create_key(
         .filter(|(k, _)| k == "allowed_providers")
         .flat_map(|(_, v)| csv(v))
         .collect();
-    if let Err(r) = validate_provider_access(&st, &access) {
+    if let Err(r) = validate_provider_access(&st, &access, &[]) {
         return r;
     }
     let fields: std::collections::HashMap<_, _> = pairs.into_iter().collect();
@@ -1691,11 +2148,17 @@ async fn create_key(
         budget_window: fields.get("budget_window").cloned(),
         budget_days: fields.get("budget_days").cloned(),
     };
-    let window = tryform!(window_form.parse());
-    let period = tryform!(period_field(
-        fields.get("budget_period").map(String::as_str),
-        false
-    ));
+    if let Err(r) = same_mode(&st, fields.get("rendered_mode").map(String::as_str)) {
+        return r;
+    }
+    let window = match window_form.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(fields.get("budget_period").map(String::as_str), false) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let budget = match opt_budget(
         fields
             .get("budget_usd")
@@ -1705,14 +2168,18 @@ async fn create_key(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let expires = tryform!(parse_expiry(
+    let expires = match expiry(
         fields
             .get("expires_at")
             .map(String::as_str)
-            .unwrap_or_default()
-    ));
+            .unwrap_or_default(),
+    ) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
     let user_id = match chosen_id(
         &st,
+        "user_name",
         "users",
         fields
             .get("user_name")
@@ -1742,7 +2209,7 @@ async fn create_key(
         Err(r) => return r,
     };
     let allowed = csv(&f.allowed_models);
-    if let Err(r) = validate_allowed_models(&st, &allowed) {
+    if let Err(r) = validate_allowed_models(&st, &allowed, &[]) {
         return r;
     }
     let allowed = if allowed.is_empty() {
@@ -1763,53 +2230,161 @@ async fn create_key(
     if st.settings().mode != "simple" {
         tryr!(set_budget(&st, "virtual_keys", id, budget, &period, window).await);
     }
-    keys_page(&st, Some(key), ListQ::default(), "/admin/keys").await
+    // The key shows once, on a page without other forms. "Done" goes back to
+    // a list that holds the new row.
+    let (back, q) = list_context(&headers, "/admin/keys");
+    let filter = key_filter(&st, &q).await.unwrap_or_default();
+    let shown = tryr!(db::keys_page(&st.db, &q.page, filter, false).await)
+        .items
+        .iter()
+        .any(|k| k.id == id);
+    let back = if shown {
+        back
+    } else {
+        format!("/admin/keys?after={}", id - 1)
+    };
+    // `done` makes the address differ, so that the link loads the list.
+    let done = format!(
+        "{}#k{id}",
+        crate::pagination::link(&back, &[("done", Some(id.to_string()))])
+    );
+    let user: String = tryr!(
+        sqlx::query_scalar("SELECT name FROM users WHERE id=?")
+            .bind(f.user_id)
+            .fetch_one(&st.db)
+            .await
+    );
+    let base = Base::new(&st);
+    let example = format!(
+        "curl {}/chat/completions \\\n  -H \"Authorization: Bearer {key}\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"model\": \"MODEL\", \"messages\": [{{\"role\": \"user\", \"content\": \"Hello\"}}]}}'",
+        base.proxy_url
+    );
+    render(KeysPage::build(
+        base,
+        KeysData {
+            keys: &[],
+            new_key: Some(NewKey {
+                secret: key,
+                user,
+                label: f.label.trim().to_owned(),
+                example,
+                done,
+            }),
+        },
+    ))
 }
 
-fn validate_provider_access(st: &AppState, access: &[String]) -> Result<(), Response> {
-    if access
-        .iter()
-        .any(|name| !st.router_table().providers.iter().any(|p| &p.name == name))
-    {
-        return Err(bad(
+/// Names that the key already `stored` stay valid, also when their Provider
+/// is deleted.
+fn validate_provider_access(
+    st: &AppState,
+    access: &[String],
+    stored: &[String],
+) -> Result<(), Response> {
+    if access.iter().any(|name| {
+        !stored.contains(name) && !st.router_table().providers.iter().any(|p| &p.name == name)
+    }) {
+        return Err(field_error(
+            "allowed_providers",
             "Unknown Provider in Provider Access. Reload the page and try again.",
         ));
     }
     Ok(())
 }
-/// The edit form of one key: Provider Access and, in Full Mode, Rate Limits.
+
+/// The stored Provider Access and Allowed models of one key.
+async fn key_lists(st: &AppState, id: i64) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT allowed_providers, allowed_models FROM virtual_keys WHERE id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+    let list = |s: Option<String>| -> Vec<String> {
+        s.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
+    Ok(row.map_or_else(Default::default, |(p, m)| (list(p), list(m))))
+}
+
+/// An empty Provider Access allows every API-key Provider, so a restricted key
+/// loses its restriction only on an explicit choice.
+fn keeps_restriction(access: &[String], stored: &[String], clear: bool) -> Result<(), Response> {
+    if access.is_empty() && !stored.is_empty() && !clear {
+        return Err(field_error(
+            "allowed_providers",
+            "Choose Providers, or select \"Allow all API-key Providers\" to remove the restriction.",
+        ));
+    }
+    Ok(())
+}
+
+/// The label of a key, or its prefix, for messages.
+async fn key_name(st: &AppState, id: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT COALESCE(NULLIF(label,''),prefix) FROM virtual_keys WHERE id=?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+}
+/// The edit form of one key: label, Allowed models, Provider Access, expiry
+/// and, in Full Mode, Budget and Rate Limits.
 async fn update_key(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let access: Vec<String> = pairs
-        .iter()
-        .filter(|(k, _)| k == "allowed_providers")
-        .flat_map(|(_, v)| csv(v))
-        .collect();
-    if let Err(r) = validate_provider_access(&st, &access) {
-        return r;
-    }
-    let field = |name: &str| {
+    let sent = |name: &str| {
         pairs
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone())
-            .unwrap_or_default()
     };
+    let field = |name: &str| sent(name).unwrap_or_default();
+    if let Err(r) = same_mode(&st, sent("rendered_mode").as_deref()) {
+        return r;
+    }
+    let mut access: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "allowed_providers")
+        .flat_map(|(_, v)| csv(v))
+        .collect();
+    let (stored_access, stored_models) = tryr!(key_lists(&st, id).await);
+    let clear = sent("clear_providers").is_some();
+    if clear {
+        access.clear();
+    }
+    if let Err(r) = validate_provider_access(&st, &access, &stored_access)
+        .and_then(|()| keeps_restriction(&access, &stored_access, clear))
+    {
+        return r;
+    }
+    let models = sent("allowed_models").map(|v| csv(&v));
+    if let Some(models) = &models
+        && let Err(r) = validate_allowed_models(&st, models, &stored_models)
+    {
+        return r;
+    }
     let limits = LimitsForm {
         rpm_limit: field("rpm_limit"),
         tpm_limit: field("tpm_limit"),
     };
-    let expires = tryform!(parse_expiry(&field("expires_at")));
+    let expires = match expiry(&field("expires_at")) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
     let window_form = BudgetWindowForm {
         budget_window: Some(field("budget_window")),
         budget_days: Some(field("budget_days")),
     };
-    let window = tryform!(window_form.parse());
-    let period = tryform!(period_field(Some(&field("budget_period")), false));
+    let window = match window_form.checked() {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let period = match parse_period(Some(&field("budget_period")), false) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let budget = match opt_budget(&field("budget_usd")) {
         Ok(b) => b,
         Err(r) => return r,
@@ -1824,38 +2399,66 @@ async fn update_key(
         tryr!(set_budget(&st, "virtual_keys", id, budget, &period, window).await);
     }
     tryr!(
-        sqlx::query("UPDATE virtual_keys SET expires_at=? WHERE id=?")
+        sqlx::query("UPDATE virtual_keys SET expires_at=?, label=COALESCE(?, label) WHERE id=?")
             .bind(expires)
+            .bind(sent("label").map(|l| l.trim().to_owned()))
             .bind(id)
             .execute(&st.db)
             .await
     );
+    if let Some(models) = models {
+        let models =
+            (!models.is_empty()).then(|| serde_json::to_string(&models).unwrap_or_default());
+        tryr!(
+            sqlx::query("UPDATE virtual_keys SET allowed_models=? WHERE id=?")
+                .bind(models)
+                .bind(id)
+                .execute(&st.db)
+                .await
+        );
+    }
     tryr!(db::update_key_providers(&st.db, id, &access).await);
-    saved(&format!("/admin/keys#k{id}"), "Virtual Key saved.")
+    let name = tryr!(key_name(&st, id).await).unwrap_or_default();
+    saved(
+        &back_to(&headers, "/admin/keys", &format!("k{id}")),
+        &format!("Virtual Key {name} saved."),
+    )
 }
 
 async fn update_key_providers(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let access: Vec<String> = pairs
+    let clear = pairs.iter().any(|(k, _)| k == "clear_providers");
+    let mut access: Vec<String> = pairs
         .into_iter()
         .filter(|(k, _)| k == "allowed_providers")
         .flat_map(|(_, v)| csv(&v))
         .collect();
-    if let Err(r) = validate_provider_access(&st, &access) {
+    let (stored, _) = tryr!(key_lists(&st, id).await);
+    if clear {
+        access.clear();
+    }
+    if let Err(r) = validate_provider_access(&st, &access, &stored)
+        .and_then(|()| keeps_restriction(&access, &stored, clear))
+    {
         return r;
     }
     tryr!(db::update_key_providers(&st.db, id, &access).await);
-    saved("/admin/keys", "Provider Access saved.")
+    saved(
+        &back_to(&headers, "/admin/keys", &format!("k{id}")),
+        "Provider Access saved.",
+    )
 }
 
 async fn update_key_limits(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<LimitsForm>,
 ) -> Response {
     let limits = match f.parse() {
@@ -1863,12 +2466,29 @@ async fn update_key_limits(
         Err(r) => return r,
     };
     tryr!(db::update_key_limits(&st.db, id, limits).await);
-    saved("/admin/keys", "Rate Limits saved.")
+    saved(
+        &back_to(&headers, "/admin/keys", &format!("k{id}")),
+        "Rate Limits saved.",
+    )
 }
 
-async fn revoke_key(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+async fn revoke_key(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
     tryr!(db::revoke_key(&st.db, id).await);
-    saved("/admin/keys", "Virtual Key revoked.")
+    let name = tryr!(key_name(&st, id).await).unwrap_or_default();
+    let (mut back, q) = list_context(&headers, "/admin/keys");
+    let user = key_filter(&st, &q).await.unwrap_or_default();
+    if tryr!(db::keys_page(&st.db, &q.page, user, false).await)
+        .items
+        .is_empty()
+    {
+        back = first_page(&back);
+    }
+    saved(&back, &format!("Virtual Key {name} revoked."))
 }
 
 // ----------------------------------------------------------------- models
@@ -1904,6 +2524,9 @@ async fn models(
             .any(|known| known.name == *p)
     }) {
         page.new_provider = p.into();
+    }
+    if let Some(id) = q.team {
+        page.filter_team = tryr!(team_name(&st, id).await);
     }
     page.pager = Pager::keyset(&uri.to_string(), &q.page, &ids);
     render(page)
@@ -1956,18 +2579,39 @@ const RATE_LABELS: [&str; 8] = [
     "Service units",
 ];
 
+const RATE_FIELDS: [&str; 8] = [
+    "input",
+    "output",
+    "cache_read",
+    "cache_write_5m",
+    "cache_write_1h",
+    "image_input",
+    "image_output",
+    "service_units",
+];
+
 /// One rate in dollars per million tokens. Blank is 0; negative is refused.
-fn rate(label: &str, s: &str) -> Result<i64, Response> {
+fn rate(field: &str, label: &str, s: &str) -> Result<i64, Response> {
     let t = s.trim();
     if t.is_empty() {
         return Ok(0);
     }
     match parse_usd(t) {
-        Some(v) if v >= 0 => Ok(v),
-        Some(_) => Err(bad(format!("The {label} rate must be 0 or more."))),
-        None => Err(bad(format!(
-            "The {label} rate \"{t}\" is not a dollar amount. Use digits and a dot, for example 2.50."
-        ))),
+        Some(v) if (0..=MAX_RATE_MICROS).contains(&v) => Ok(v),
+        Some(v) if v > 0 => Err(field_error(
+            field,
+            format!("The {label} rate must be $1,000,000 or less per million tokens."),
+        )),
+        Some(_) => Err(field_error(
+            field,
+            format!("The {label} rate must be 0 or more."),
+        )),
+        None => Err(field_error(
+            field,
+            format!(
+                "The {label} rate \"{t}\" is not a dollar amount. Use digits and a dot, for example 2.50."
+            ),
+        )),
     }
 }
 
@@ -2007,7 +2651,7 @@ impl RatesForm {
         }
         let mut v = [0; 8];
         for (i, s) in self.fields().iter().enumerate() {
-            v[i] = rate(RATE_LABELS[i], s)?;
+            v[i] = rate(RATE_FIELDS[i], RATE_LABELS[i], s)?;
         }
         let base = rates_of(v);
         let tiers = parse_tiers(&self.tiers)?;
@@ -2016,17 +2660,20 @@ impl RatesForm {
             && base.service_units == 0
             && self.allow_zero.is_empty()
         {
-            return Err(bad(match card {
-                CardUse::NewModel => {
-                    "The Input and Output rates are 0, so the requests of this Model would have no Cost and would not be flagged as Unpriced. Select \"Input and Output are $0 on purpose\" to save a $0 Cost Card, or leave all rates blank to keep the Model Unpriced."
-                }
-                CardUse::Cost => {
-                    "The Input and Output rates are 0, so the requests of this Model would have no Cost. Select \"Input and Output are $0 on purpose\" to save a $0 Cost Card."
-                }
-                CardUse::Price => {
-                    "The Input and Output rates are 0, so Users would pay nothing for this Model. Select \"Input and Output are $0 on purpose\" to save a $0 Price."
-                }
-            }));
+            return Err(field_error(
+                "input",
+                match card {
+                    CardUse::NewModel => {
+                        "The Input and Output rates are 0, so the requests of this Model would have no Cost and would not be flagged as Unpriced. Select \"Input and Output are $0 on purpose\" to save a $0 Cost Card, or leave all rates blank to keep the Model Unpriced."
+                    }
+                    CardUse::Cost => {
+                        "The Input and Output rates are 0, so the requests of this Model would have no Cost. Select \"Input and Output are $0 on purpose\" to save a $0 Cost Card."
+                    }
+                    CardUse::Price => {
+                        "The Input and Output rates are 0, so Users would pay nothing for this Model. Select \"Input and Output are $0 on purpose\" to save a $0 Price."
+                    }
+                },
+            ));
         }
         let batch_multiplier_bp = if self.batch_multiplier_bp.trim().is_empty() {
             None
@@ -2036,7 +2683,10 @@ impl RatesForm {
                     .trim()
                     .parse::<u16>()
                     .map_err(|_| {
-                        bad("Batch multiplier must be whole basis points from 0 to 65535.")
+                        field_error(
+                            "batch_multiplier_bp",
+                            "Batch multiplier must be whole basis points from 0 to 65535.",
+                        )
                     })?,
             )
         };
@@ -2060,20 +2710,27 @@ fn parse_tiers(s: &str) -> Result<Vec<ContextTier>, Response> {
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() != 6 && parts.len() != 8 && parts.len() != 9 {
-            return Err(bad(format!(
-                "Context Tier line {n} has {} numbers. {HELP}",
-                parts.len()
-            )));
+            return Err(field_error(
+                "tiers",
+                format!("Context Tier line {n} has {} numbers. {HELP}", parts.len()),
+            ));
         }
         let above: i64 = parts[0].parse().ok().filter(|v| *v >= 0).ok_or_else(|| {
-            bad(format!(
-                "Context Tier line {n} must start with a whole number of input tokens, for example 200000. \"{}\" is not one.",
-                parts[0]
-            ))
+            field_error(
+                "tiers",
+                format!(
+                    "Context Tier line {n} must start with a whole number of input tokens, for example 200000. \"{}\" is not one.",
+                    parts[0]
+                ),
+            )
         })?;
         let mut v = [0; 8];
         for (i, p) in parts[1..].iter().enumerate() {
-            v[i] = rate(&format!("Context Tier line {n} {}", RATE_LABELS[i]), p)?;
+            v[i] = rate(
+                "tiers",
+                &format!("Context Tier line {n} {}", RATE_LABELS[i]),
+                p,
+            )?;
         }
         out.push(ContextTier {
             above_input_tokens: above,
@@ -2092,6 +2749,9 @@ fn zero_note(r: &Rates) -> &'static str {
     }
 }
 
+const COMMA_NAME: &str =
+    "A Model name cannot contain a comma, because lists of allowed Models use commas.";
+
 /// Model names and aliases must not overlap, so that each model string
 /// resolves to one Model. `own` is the Model that is being changed.
 fn check_names(
@@ -2103,25 +2763,32 @@ fn check_names(
     let cat = st.catalog();
     let others: Vec<_> = cat.models.iter().filter(|m| Some(m.id) != own).collect();
     if let Some(m) = others.iter().find(|m| m.aliases.iter().any(|a| a == name)) {
-        return Err(bad(format!(
-            "{name} is already an alias of Model {}. Choose another name, or remove the alias from that Model first.",
-            m.name
-        )));
+        return Err(field_error(
+            "name",
+            format!(
+                "{name} is already an alias of Model {}. Choose another name, or remove the alias from that Model first.",
+                m.name
+            ),
+        ));
     }
     for a in aliases {
         if a == name {
-            return Err(bad(format!(
-                "The alias {a} is the same as the Model name. Remove it from the aliases."
-            )));
+            return Err(field_error(
+                "aliases",
+                format!("The alias {a} is the same as the Model name. Remove it from the aliases."),
+            ));
         }
         if let Some(m) = others
             .iter()
             .find(|m| &m.name == a || m.aliases.contains(a))
         {
-            return Err(bad(format!(
-                "The alias {a} is already used by Model {}. Choose another alias.",
-                m.name
-            )));
+            return Err(field_error(
+                "aliases",
+                format!(
+                    "The alias {a} is already used by Model {}. Choose another alias.",
+                    m.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -2147,10 +2814,16 @@ async fn create_model(
     let _guard = st.settings_write.lock().await;
     let name = f.name.trim();
     if name.is_empty() {
-        return bad("Enter a name for the Model, for example gpt-4o.");
+        return field_error("name", "Enter a name for the Model, for example gpt-4o.");
+    }
+    if name.contains(',') {
+        return field_error("name", COMMA_NAME);
     }
     if f.provider.is_empty() {
-        return bad("Add a Provider first. A Model needs a Provider.");
+        return field_error(
+            "provider",
+            "Add a Provider first. A Model needs a Provider.",
+        );
     }
     if !st
         .router_table()
@@ -2158,7 +2831,10 @@ async fn create_model(
         .iter()
         .any(|p| p.name == f.provider)
     {
-        return bad("Unknown Provider. Reload the page and choose a Provider from the list.");
+        return field_error(
+            "provider",
+            "Unknown Provider. Reload the page and choose a Provider from the list.",
+        );
     }
     let aliases = csv(&f.aliases);
     if let Err(r) = check_names(&st, None, name, &aliases) {
@@ -2178,9 +2854,12 @@ async fn create_model(
     let id = match db::create_model(&st.db, name, &f.provider, &aliases).await {
         Ok(id) => id,
         Err(e) if is_unique_violation(&e) => {
-            return bad(format!(
-                "A Model named {name} already exists. Choose another name, or open that Model to change it."
-            ));
+            return field_error(
+                "name",
+                format!(
+                    "A Model named {name} already exists. Choose another name, or open that Model to change it."
+                ),
+            );
         }
         Err(e) => return internal(e),
     };
@@ -2258,8 +2937,38 @@ async fn model_detail(
     render(page)
 }
 
+/// The name of the Model that a form was rendered for. SQLite can give a
+/// deleted Model's id to a new Model, so `expect` must match when it is sent.
+/// The caller holds `settings_write`.
+async fn listed_model(st: &AppState, id: i64, expect: Option<&str>) -> Result<String, Response> {
+    // The database decides: the catalog in memory can be older than a row.
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM models WHERE id=?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+        .map_err(|e| internal(e.into()))?;
+    name.filter(|name| expect.is_none_or(|e| e == name))
+        .ok_or_else(|| bad("This Model changed in another tab. Reload the page and try again."))
+}
+
+#[derive(Deserialize)]
+struct ExpectForm {
+    expect: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CostForm {
+    expect: Option<String>,
+    #[serde(flatten)]
+    rates: RatesForm,
+}
+
 #[derive(Deserialize)]
 struct ModelForm {
+    expect: Option<String>,
+    /// Blank keeps the name.
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     provider: String,
     #[serde(default)]
@@ -2273,26 +2982,98 @@ async fn update_model(
     Form(f): Form<ModelForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    let old = match listed_model(&st, id, f.expect.as_deref()).await {
+        Ok(name) => name,
+        Err(r) => return r,
+    };
     if !st
         .router_table()
         .providers
         .iter()
         .any(|p| p.name == f.provider)
     {
-        return bad("Unknown Provider. Reload the page and choose a Provider from the list.");
+        return field_error(
+            "provider",
+            "Unknown Provider. Reload the page and choose a Provider from the list.",
+        );
     }
-    let Some(name) = st
-        .catalog()
-        .models
-        .iter()
-        .find(|m| m.id == id)
-        .map(|m| m.name.clone())
-    else {
-        return bad("This Model does not exist any more. Go to Models and reload the page.");
-    };
     let aliases = csv(&f.aliases);
-    if let Err(r) = check_names(&st, Some(id), &name, &aliases) {
+    let name = Some(f.name.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&old);
+    if let Err(r) = check_names(&st, Some(id), name, &aliases) {
         return r;
+    }
+    if name != old {
+        if name.contains(',') {
+            return field_error("name", COMMA_NAME);
+        }
+        if st.catalog().models.iter().any(|m| m.name == name) {
+            return field_error(
+                "name",
+                format!("A Model named {name} already exists. Choose another name."),
+            );
+        }
+        // A key allowlist follows a rename, and a Route wins over a Model:
+        // the new name would give each key access to that Route.
+        if st.router_table().routes.iter().any(|r| r.name == name) {
+            return field_error(
+                "name",
+                format!("A Route named {name} exists. Choose another name."),
+            );
+        }
+        // The longest prefix wins, so ask the catalog as it would be.
+        let mut next = (*st.catalog()).clone();
+        if let Some(m) = next.models.iter_mut().find(|m| m.id == id) {
+            m.name = name.to_owned();
+            m.aliases = aliases.clone();
+        }
+        let lost = |sent: &str| next.resolve(sent).is_none_or(|m| m.id != id);
+        if let Some(u) = route_uses(&st, id).iter().find(|u| lost(&u.sent)) {
+            let RouteUse {
+                route,
+                sent,
+                fallback,
+            } = u;
+            let message = if *fallback {
+                format!(
+                    "Route {route} uses the Fallback {sent}. Change that Fallback first, or keep {sent} as an alias."
+                )
+            } else {
+                format!(
+                    "Route {route} uses the name {sent}. Change that Deployment first, or keep {sent} as an alias."
+                )
+            };
+            return field_error("name", message);
+        }
+        // The key allowlists name a Model too. A Route name is that Route,
+        // and the rename rewrites the old name itself.
+        let keys: Vec<(String, String)> = tryr!(
+            sqlx::query_as(
+                "SELECT COALESCE(NULLIF(k.label, ''), k.prefix), a.value \
+                 FROM virtual_keys k, json_each(k.allowed_models) a \
+                 WHERE k.revoked_at IS NULL AND json_valid(k.allowed_models) ORDER BY k.id"
+            )
+            .fetch_all(&st.db)
+            .await
+        );
+        let table = st.router_table();
+        let cat = st.catalog();
+        if let Some((key, allowed)) = keys.iter().find(|(_, a)| {
+            *a != old
+                && !table.routes.iter().any(|r| r.name == *a)
+                && cat.resolve(a).is_some_and(|m| m.id == id)
+                && lost(a)
+        }) {
+            return field_error(
+                "name",
+                format!(
+                    "Virtual Key {key} allows the name {allowed}. Change its Models first, or keep {allowed} as an alias."
+                ),
+            );
+        }
+        let route_name = st.router_table().routes.iter().any(|r| r.name == old);
+        tryr!(db::rename_model(&st.db, id, &old, name, route_name).await);
     }
     tryr!(db::update_model(&st.db, id, &f.provider, &aliases).await);
     tryr!(st.reload_catalog().await);
@@ -2302,13 +3083,84 @@ async fn update_model(
     )
 }
 
+/// A model name in a Route that resolves to a Model.
+struct RouteUse {
+    route: String,
+    sent: String,
+    fallback: bool,
+}
+
+/// The Deployments and Fallbacks that resolve to this Model, as the runtime
+/// resolves them: a Fallback that names a Route is that Route.
+fn route_uses(st: &AppState, id: i64) -> Vec<RouteUse> {
+    let cat = st.catalog();
+    let table = st.router_table();
+    let is_it = |name: &str| cat.resolve(name).is_some_and(|m| m.id == id);
+    let mut uses = Vec::new();
+    for r in &table.routes {
+        let add = |sent: &String, fallback| RouteUse {
+            route: r.name.clone(),
+            sent: sent.clone(),
+            fallback,
+        };
+        uses.extend(
+            r.deployments
+                .iter()
+                .filter(|d| is_it(&d.model))
+                .map(|d| add(&d.model, false)),
+        );
+        uses.extend(
+            r.fallbacks
+                .iter()
+                .filter(|f| !table.routes.iter().any(|r| r.name == **f) && is_it(f))
+                .map(|f| add(f, true)),
+        );
+    }
+    uses
+}
+
+async fn delete_model(
+    _: Admin,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<ExpectForm>,
+) -> Response {
+    let _guard = st.settings_write.lock().await;
+    let name = match listed_model(&st, id, f.expect.as_deref()).await {
+        Ok(name) => name,
+        Err(r) => return r,
+    };
+    if let Some(u) = route_uses(&st, id).first() {
+        let route = &u.route;
+        return bad(if u.fallback {
+            format!(
+                "Route {route} uses this Model as a Fallback. Remove the Fallback or delete the Route first."
+            )
+        } else {
+            format!(
+                "Route {route} uses this Model. Remove that Deployment or delete the Route first."
+            )
+        });
+    }
+    if let Some(why) = tryr!(db::model_use(&st.db, id).await) {
+        return bad(format!("Model {name} {why}"));
+    }
+    tryr!(db::delete_model(&st.db, id).await);
+    tryr!(st.reload_catalog().await);
+    saved("/admin/models", &format!("Model {name} deleted."))
+}
+
 async fn set_cost(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
-    Form(f): Form<RatesForm>,
+    Form(f): Form<CostForm>,
 ) -> Response {
-    let rates = match f.card(CardUse::Cost) {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
+        return r;
+    }
+    let rates = match f.rates.card(CardUse::Cost) {
         Ok(Some(r)) => r,
         Ok(None) => {
             return bad(
@@ -2330,6 +3182,7 @@ async fn set_cost(
 
 #[derive(Deserialize)]
 struct PriceForm {
+    expect: Option<String>,
     /// "default", "markup" or "rates". For Team overrides, "default" removes it.
     mode: String,
     #[serde(default)]
@@ -2348,17 +3201,12 @@ impl PriceForm {
             "markup" => {
                 let t = self.markup_percent.trim();
                 if t.is_empty() {
-                    return Err(bad(
+                    return Err(field_error(
+                        "markup_percent",
                         "Enter the Markup in percent, for example 25. Or choose another option.",
                     ));
                 }
-                let bp = percent(t)?;
-                if bp < -10_000 {
-                    return Err(bad(
-                        "A Markup below -100% gives a negative Price. Enter -100 or more.",
-                    ));
-                }
-                Ok(Some(PriceSpec::MarkupBp(bp)))
+                Ok(Some(PriceSpec::MarkupBp(percent("markup_percent", t)?)))
             }
             "rates" => match self.rates.card(CardUse::Price)? {
                 Some(r) => Ok(Some(PriceSpec::Rates(r))),
@@ -2372,10 +3220,10 @@ impl PriceForm {
 }
 
 /// A note for the success message when explicit Price rates are not more
-/// than the Cost Card rates.
-fn margin_note(st: &AppState, id: i64, spec: Option<&PriceSpec>) -> &'static str {
+/// than the Cost Card rates, over every billable class.
+fn margin_note(st: &AppState, id: i64, spec: Option<&PriceSpec>) -> String {
     let Some(PriceSpec::Rates(p)) = spec else {
-        return "";
+        return String::new();
     };
     let cat = st.catalog();
     let Some((_, c)) = cat
@@ -2384,15 +3232,41 @@ fn margin_note(st: &AppState, id: i64, spec: Option<&PriceSpec>) -> &'static str
         .find(|m| m.id == id)
         .and_then(|m| m.cost.as_ref())
     else {
-        return "";
+        return String::new();
     };
-    let (p, c) = (&p.base, &c.base);
-    if p.input < c.input || p.output < c.output {
-        " The Price is lower than the Cost for Input or Output."
-    } else if p.input == c.input && p.output == c.output {
-        " The Price is the same as the Cost, so there is no margin."
+    let values = |r: &Rates| {
+        [
+            r.input,
+            r.output,
+            r.cache_read,
+            r.cache_write_5m,
+            r.cache_write_1h,
+            r.image_input,
+            r.image_output,
+            r.service_units,
+        ]
+    };
+    let billable: Vec<_> = RATE_LABELS
+        .into_iter()
+        .zip(values(&p.base))
+        .zip(values(&c.base))
+        .map(|((label, price), cost)| (label, price, cost))
+        .filter(|&(_, price, cost)| price != 0 || cost != 0)
+        .collect();
+    let lower: Vec<_> = billable
+        .iter()
+        .filter(|(_, price, cost)| price < cost)
+        .map(|(label, ..)| *label)
+        .collect();
+    if !lower.is_empty() {
+        format!(
+            " The Price is lower than the Cost for {}.",
+            lower.join(" and ")
+        )
+    } else if !billable.is_empty() && billable.iter().all(|(_, price, cost)| price == cost) {
+        " The Price is the same as the Cost, so there is no margin.".into()
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -2402,6 +3276,10 @@ async fn set_price(
     Path(id): Path<i64>,
     Form(f): Form<PriceForm>,
 ) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
+        return r;
+    }
     let spec = match f.spec() {
         Ok(s) => s,
         Err(r) => return r,
@@ -2424,10 +3302,16 @@ async fn set_team_price(
     _: Admin,
     State(st): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<PriceForm>,
 ) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
+        return r;
+    }
     let team = match chosen_id(
         &st,
+        "team_name",
         "teams",
         f.team_name.as_deref().unwrap_or(&f.team_id),
         false,
@@ -2454,8 +3338,12 @@ async fn set_team_price(
         }
     };
     tryr!(st.reload_catalog().await);
+    let row = match &spec {
+        Some(_) => format!("override-{team}"),
+        None => "team-prices".into(),
+    };
     saved(
-        &format!("/admin/models/{id}#team-prices"),
+        &back_to(&headers, &format!("/admin/models/{id}"), &row),
         &format!("{message}{}", margin_note(&st, id, spec.as_ref())),
     )
 }
@@ -2474,23 +3362,29 @@ async fn set_settings(
 ) -> Response {
     let _guard = st.settings_write.lock().await;
     let value = f.default_markup_percent.trim();
+    let field = "default_markup_percent";
     if value.is_empty() {
-        return bad("Enter the Default Markup in percent, for example 20.");
+        return field_error(
+            field,
+            "Enter the Default Markup in percent, for example 20.",
+        );
     }
-    let mut cfg = tryr!(crate::settings::load(&st.db, &st.secret_key).await).0;
-    cfg.server.default_markup_percent = match value.parse() {
-        Ok(v) => v,
-        Err(_) => return bad("Enter the Default Markup as a number, for example 20."),
-    };
-    if let Err(e) = cfg.validate() {
-        return bad(e.to_string());
-    }
-    let bp = match percent(value) {
+    let bp = match percent(field, value) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    if bp < -10_000 {
-        return bad("A Markup below -100% gives a negative Price. Enter -100 or more.");
+    let mut cfg = tryr!(crate::settings::load(&st.db, &st.secret_key).await).0;
+    cfg.server.default_markup_percent = match value.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return field_error(
+                field,
+                "Enter the Default Markup as a number, for example 20.",
+            );
+        }
+    };
+    if let Err(e) = cfg.validate() {
+        return field_error(field, e);
     }
     tryr!(db::set_default_markup_bp(&st.db, bp).await);
     tryr!(st.reload_catalog().await);
@@ -2599,6 +3493,7 @@ async fn ledger_query(
     let (from_ms, to_ms) = (date(&q.from, false), date(&q.to, true));
     let user_id = match chosen_id(
         st,
+        "user",
         "users",
         some_text(&q.user).unwrap_or_default(),
         true,
@@ -2612,16 +3507,37 @@ async fn ledger_query(
             Some(-1)
         }
     };
+    let status = some_text(&q.status).map(str::parse::<i64>);
+    let provider_key = some_text(&q.provider_key).map(str::parse::<i64>);
+    let has_retries = some_text(&q.has_retries).map(str::parse::<bool>);
+    let invalid = if matches!(status, Some(Err(_))) {
+        Some("The Status filter must be a number, for example 429. Change it and try again.")
+    } else if provider_key
+        .as_ref()
+        .is_some_and(|k| !matches!(k, Ok(n) if *n > 0))
+    {
+        Some("The Provider Key filter must be a Key number, 1 or higher. Change it and try again.")
+    } else if matches!(has_retries, Some(Err(_))) {
+        Some("The Retries filter must be true or false. Choose a value from the list.")
+    } else {
+        None
+    };
+    let mut user_id = user_id;
+    if let Some(message) = invalid {
+        error = Some(message.into());
+        // Show no entries: a dropped value would show more than was asked for.
+        user_id = Some(-1);
+    }
     let limit = q.limit.unwrap_or(LEDGER_PAGE).clamp(1, 200);
     let query = db::LedgerQuery {
         rule: some_text(&q.rule).map(str::to_owned),
-        status: some_text(&q.status).and_then(|s| s.parse().ok()),
+        status: status.and_then(Result::ok),
         error_class: some_text(&q.error_class).map(str::to_owned),
-        provider_key: some_text(&q.provider_key)
-            .and_then(|s| s.parse::<i64>().ok())
+        provider_key: provider_key
+            .and_then(Result::ok)
             .filter(|i| *i > 0)
             .map(|i| i - 1),
-        has_retries: some_text(&q.has_retries).map(|s| s == "true"),
+        has_retries: has_retries.and_then(Result::ok),
         filter,
         user_id,
         provider: some_text(&q.provider).map(str::to_owned),
@@ -2683,12 +3599,62 @@ async fn ledger(
         shown: rows.len(),
         ..Default::default()
     };
+    let detail = match q.entry {
+        Some(id) => tryr!(db::ledger_entry(&st.db, id).await),
+        None => None,
+    };
     let labels = tryr!(settings::key_labels(&st, &rows).await);
     let key_label = |provider: &str, index: i64| labels.get(&(provider.to_owned(), index)).cloned();
-    let unpriced_models = if filter == LedgerFilter::Unpriced {
+    let unpriced = if filter == LedgerFilter::Unpriced {
         tryr!(db::unpriced_models(&st.db).await)
     } else {
         vec![]
+    };
+    // The flag is from the time of the request: ask the current catalog.
+    let catalog = st.catalog();
+    let (unpriced_models, ready_models) = unpriced
+        .into_iter()
+        .partition(|m| catalog.quote(Some(m), None, &Default::default()).unpriced);
+    let uri = uri.to_string();
+    let here = |changes: &[(&str, Option<String>)]| crate::pagination::link(&uri, changes);
+    let older_or_newer = q.after.is_some() || some_text(&q.before).is_some();
+    let first_page =
+        older_or_newer.then(|| here(&[("before", None), ("after", None), ("entry", None)]));
+    let today = chrono::Utc::now().date_naive();
+    let ranges = [("Today", 0), ("7 days", 6), ("30 days", 29)]
+        .into_iter()
+        .map(|(label, days)| {
+            let from = today - chrono::Days::new(days);
+            let href = here(&[
+                ("before", None),
+                ("after", None),
+                ("entry", None),
+                ("from", Some(from.to_string())),
+                ("to", Some(today.to_string())),
+            ]);
+            (label, href)
+        })
+        .collect();
+    let custom_limit = q.limit.map(|_| limit);
+    let page_size = custom_limit.map(|l| l.to_string());
+    let without_filters = |tab: &str| {
+        crate::pagination::link(
+            "/admin/ledger",
+            &[
+                ("filter", (tab != "all").then(|| tab.to_owned())),
+                ("limit", page_size.clone()),
+            ],
+        )
+    };
+    let export_href = crate::pagination::link(&q.link(name, None), &[("limit", None)]).replacen(
+        "/admin/ledger",
+        "/admin/ledger.csv",
+        1,
+    );
+    let view = |r: &db::LedgerRow| {
+        let mut v = LedgerView::build(r, &key_label);
+        v.link_from(&uri);
+        v
     };
     let filters = LedgerFilterView {
         rule: q.rule.clone().unwrap_or_default(),
@@ -2713,6 +3679,7 @@ async fn ledger(
             || query.model.is_some()
             || some_text(&q.from).is_some()
             || some_text(&q.to).is_some(),
+        limit: custom_limit,
     };
     render(LedgerPage {
         live_cursor,
@@ -2730,10 +3697,15 @@ async fn ledger(
             None
         },
         pager,
-        rows: rows
-            .iter()
-            .map(|r| LedgerView::build(r, &key_label))
-            .collect(),
+        rows: rows.iter().map(view).collect(),
+        detail: detail.as_ref().map(view),
+        close_href: here(&[("entry", None)]),
+        first_page,
+        ranges,
+        export_href,
+        all_href: without_filters("all"),
+        clear_href: without_filters(name),
+        ready_models,
         filter: name,
         filters,
         tab_all: q.link("all", None),
@@ -2747,6 +3719,123 @@ async fn ledger(
     })
 }
 
+/// The most rows that one CSV export holds.
+const CSV_ROWS: usize = 10_000;
+
+/// A CSV field. Clients choose some texts, so a spreadsheet must not read one
+/// as a formula.
+fn csv_text(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_owned()
+    };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// Exact US dollars for a spreadsheet: six decimals, no symbol.
+fn csv_usd(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let m = micros.unsigned_abs();
+    format!("{sign}{}.{:06}", m / 1_000_000, m % 1_000_000)
+}
+
+fn csv_flags(r: &db::LedgerRow, simple: bool) -> String {
+    let mut flags = Vec::new();
+    if !r.hook_summary.is_empty() {
+        flags.push(r.hook_summary.clone());
+    }
+    if !r.guardrail_rules.is_empty() {
+        flags.push(format!("guardrail: {}", r.guardrail_rules));
+    }
+    for (set, flag) in [
+        (r.semantic_cache_hit, "semantic_cache_hit"),
+        (r.cache_hit && !r.semantic_cache_hit, "cache hit"),
+        (r.semantic_cache_embed, "semantic_cache_embed"),
+        (r.captured, "captured"),
+        (r.streamed, "stream"),
+        (r.unpriced && !simple, "unpriced"),
+        (r.estimated && !simple, "estimated"),
+        (r.client_aborted, "client aborted"),
+    ] {
+        if set {
+            flags.push(flag.into());
+        }
+    }
+    flags.join("; ")
+}
+
+/// The filtered Ledger as CSV, newest first. It ignores the page.
+async fn ledger_csv(_: Admin, State(st): State<AppState>, Query(q): Query<LedgerQ>) -> Response {
+    let simple = st.settings().mode == "simple";
+    let (mut query, _, error) = match ledger_query(&st, &q, simple).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(error) = error {
+        // An ignored value would export more than the Operator asked for.
+        return page_error(StatusCode::BAD_REQUEST, &error);
+    }
+    (query.before_id, query.after_id, query.limit) = (None, None, 200);
+    let money = if simple {
+        ""
+    } else {
+        "Price (USD),Cost (USD),"
+    };
+    let mut out = format!(
+        "Entry,Time (UTC),User,Virtual Key,Model,Provider,Status,Flags,Tokens in,Tokens out,{money}Latency (ms)\r\n"
+    );
+    let mut count = 0;
+    while count < CSV_ROWS {
+        query.limit = 200.min((CSV_ROWS - count) as i64);
+        let rows = tryr!(db::ledger_window(&st.db, &query).await);
+        for r in &rows {
+            let time = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default();
+            let model = r.model.as_deref().or(r.requested_model.as_deref());
+            let money = if simple {
+                String::new()
+            } else {
+                format!("{},{},", csv_usd(r.price_micros), csv_usd(r.cost_micros))
+            };
+            out.push_str(&format!(
+                "{},{time},{},{},{},{},{},{},{},{},{money}{}\r\n",
+                r.id,
+                csv_text(&r.user),
+                csv_text(&r.key_label),
+                csv_text(model.unwrap_or_default()),
+                csv_text(&r.provider),
+                r.status,
+                csv_text(&csv_flags(r, simple)),
+                r.input,
+                r.output,
+                r.latency_ms,
+            ));
+        }
+        count += rows.len();
+        match rows.last() {
+            Some(last) if rows.len() as i64 == query.limit => query.before_id = Some(last.id),
+            _ => break,
+        }
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ledger.csv\"",
+            ),
+        ],
+        out,
+    )
+        .into_response()
+}
+
 async fn reprice(_: Admin, State(st): State<AppState>) -> Response {
     if st.settings().mode == "simple" {
         return Redirect::to("/admin/ledger").into_response();
@@ -2758,4 +3847,70 @@ async fn reprice(_: Admin, State(st): State<AppState>) -> Response {
         n => format!("Priced {n} entries."),
     };
     saved("/admin/ledger?filter=unpriced", &message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_next_accepts_only_local_dashboard_addresses() {
+        for good in [
+            "/admin",
+            "/admin/ledger?provider=a&status=200",
+            "/admin?range=7d",
+        ] {
+            assert_eq!(safe_next(good), Some(good));
+        }
+        for bad in [
+            "",
+            "admin",
+            "https://evil.example/admin",
+            "//evil.example/admin",
+            "/admin//evil.example",
+            "/admin\\evil.example",
+            "/\\evil.example",
+            "/administrator",
+            "/elsewhere",
+            "/admin/x\r\ny",
+            "/admin/login",
+            "/admin/logout",
+        ] {
+            assert_eq!(safe_next(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn back_to_keeps_the_list_parameters_of_the_same_page() {
+        let headers = |referer: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, "host:1".parse().unwrap());
+            h.insert(header::REFERER, referer.parse().unwrap());
+            h
+        };
+        let h = headers("http://host:1/admin/users?q=a+b&page=2&evil=1&team=3#old");
+        assert_eq!(
+            back_to(&h, "/admin/users", "user-7"),
+            "/admin/users?q=a+b&page=2&team=3#user-7"
+        );
+        assert_eq!(
+            back_to(&h, "/admin/users", ""),
+            "/admin/users?q=a+b&page=2&team=3"
+        );
+        let kept = "pool_page=2&pool_provider=p&deployments_page=3&deployments_route=r&revoked_after=4&revoked_before=5&added=a&created=c";
+        let h = headers(&format!("http://host:1/admin/keys?{kept}&evil=1"));
+        assert_eq!(
+            back_to(&h, "/admin/keys", ""),
+            format!("/admin/keys?{kept}")
+        );
+        let h = headers("http://host:1/admin/users?q=a+b&page=2&evil=1&team=3#old");
+        // Another page or another origin gives no query.
+        assert_eq!(back_to(&h, "/admin/keys", "k"), "/admin/keys#k");
+        let h = headers("http://other/admin/users?page=2");
+        assert_eq!(back_to(&h, "/admin/users", ""), "/admin/users");
+        assert_eq!(
+            back_to(&HeaderMap::new(), "/admin/users", ""),
+            "/admin/users"
+        );
+    }
 }

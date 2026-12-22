@@ -51,62 +51,78 @@ pub fn estimated_tokens(body: &Value) -> u64 {
     serde_json::json!({"messages":body.get("messages"),"input":body.get("input"),"system":body.get("system"),"instructions":body.get("instructions"),"tools":body.get("tools"),"prompt":body.get("prompt")}).to_string().len().div_ceil(4) as u64
 }
 impl Conditions {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            [self.key_id, self.user_id, self.team_id]
-                .into_iter()
-                .flatten()
-                .all(|v| v > 0),
-            "Choose a valid identity."
-        );
-        anyhow::ensure!(
-            self.min_tokens
-                .zip(self.max_tokens)
-                .is_none_or(|(min, max)| min <= max),
-            "Minimum tokens must not exceed maximum tokens."
-        );
-        anyhow::ensure!(
-            self.model.len() <= 200 && matches!(self.model_op.as_str(), "" | "equals" | "prefix"),
-            "Choose Model equals or prefix, with at most 200 characters."
-        );
-        anyhow::ensure!(
-            matches!(
-                self.format.as_str(),
-                "" | "openai" | "anthropic" | "gemini" | "bedrock"
-            ),
-            "Choose a client format."
-        );
-        anyhow::ensure!(
-            matches!(
-                self.endpoint.as_str(),
-                "" | "chat_completions"
-                    | "responses"
-                    | "messages"
-                    | "count_tokens"
-                    | "embeddings"
-                    | "images"
-                    | "rerank"
-                    | "audio_transcription"
-                    | "audio_translation"
-                    | "audio_speech"
-                    | "other"
-            ),
-            "Choose an endpoint."
-        );
-        if !self.header_name.is_empty() {
-            axum::http::HeaderName::from_bytes(self.header_name.as_bytes())
-                .map_err(|_| anyhow::anyhow!("Use a valid header name."))?;
-            anyhow::ensure!(
-                self.header_name.len() <= 128
-                    && self.header_value.len() <= 512
-                    && matches!(self.header_op.as_str(), "equals" | "contains" | "regex"),
-                "Use a header operator and at most 512 bytes for its value."
-            );
-            if self.header_op == "regex" {
-                self.regex()?;
+    /// The first invalid condition: its rule form field and a message.
+    pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
+        for (id, field) in [
+            (self.key_id, "key_id"),
+            (self.user_id, "user_id"),
+            (self.team_id, "team_id"),
+        ] {
+            if id.is_some_and(|v| v <= 0) {
+                return Err((field, "Choose a valid identity."));
             }
-        } else {
-            anyhow::ensure!(self.header_value.is_empty(), "Enter the header name.");
+        }
+        if self
+            .min_tokens
+            .zip(self.max_tokens)
+            .is_some_and(|(min, max)| min > max)
+        {
+            return Err((
+                "max_tokens",
+                "Minimum tokens must not exceed maximum tokens.",
+            ));
+        }
+        if self.model.len() > 200 || !matches!(self.model_op.as_str(), "" | "equals" | "prefix") {
+            return Err((
+                "model",
+                "Choose Model equals or prefix, with at most 200 characters.",
+            ));
+        }
+        if !matches!(
+            self.format.as_str(),
+            "" | "openai" | "anthropic" | "gemini" | "bedrock"
+        ) {
+            return Err(("format", "Choose a client format."));
+        }
+        if !matches!(
+            self.endpoint.as_str(),
+            "" | "chat_completions"
+                | "responses"
+                | "messages"
+                | "count_tokens"
+                | "embeddings"
+                | "images"
+                | "rerank"
+                | "audio_transcription"
+                | "audio_translation"
+                | "audio_speech"
+                | "other"
+        ) {
+            return Err(("endpoint", "Choose an endpoint."));
+        }
+        if self.header_name.is_empty() {
+            if !self.header_value.is_empty() {
+                return Err(("header_name", "Enter the header name."));
+            }
+            return Ok(());
+        }
+        if axum::http::HeaderName::from_bytes(self.header_name.as_bytes()).is_err() {
+            return Err(("header_name", "Use a valid header name."));
+        }
+        if self.header_name.len() > 128
+            || self.header_value.len() > 512
+            || !matches!(self.header_op.as_str(), "equals" | "contains" | "regex")
+        {
+            return Err((
+                "header_value",
+                "Use a header operator and at most 512 bytes for its value.",
+            ));
+        }
+        if self.header_op == "regex" && self.regex().is_err() {
+            return Err((
+                "header_value",
+                "Use a valid header regex of at most 512 bytes and 1 MiB compiled size.",
+            ));
         }
         Ok(())
     }

@@ -143,6 +143,8 @@ struct Pending {
     config: String,
     discovery: Discovery,
     link: Option<Link>,
+    /// The page to open after sign-in, checked with `safe_next`.
+    next: Option<String>,
 }
 struct Link {
     actor: i64,
@@ -324,58 +326,96 @@ async fn save(
         let r = get(&format!("role_{n}"));
         if !group.is_empty() {
             if group.len() > 256 || !role(&r) || c.mappings.iter().any(|m| m.group == group) {
-                return bad("Use a unique group name and choose Owner, Admin or Viewer.");
+                return field_error(
+                    &format!("group_{n}"),
+                    "Use a unique group name and choose Owner, Admin or Viewer.",
+                );
             }
             c.mappings.push(Mapping { group, role: r });
         }
     }
-    if !matches!(
-        c.token_auth.as_str(),
-        "client_secret_basic" | "client_secret_post"
-    ) || !matches!(c.default_role.as_str(), "deny" | "admin" | "viewer")
-        || c.groups_claim.is_empty()
-        || c.groups_claim.len() > 128
-        || c.button_label.is_empty()
-        || c.button_label.len() > 80
-        || c.scopes.len() > 1024
-        || !c.scopes.split_whitespace().any(|s| s == "openid")
-    {
-        return bad(
-            "Choose token authentication, a default role, a groups claim, a button label, and scopes that include openid.",
-        );
+    let invalid = [
+        (
+            !matches!(
+                c.token_auth.as_str(),
+                "client_secret_basic" | "client_secret_post"
+            ),
+            "token_auth",
+            "Choose a token endpoint authentication method.",
+        ),
+        (
+            !matches!(c.default_role.as_str(), "deny" | "admin" | "viewer"),
+            "default_role",
+            "Choose a role for users when no group matches.",
+        ),
+        (
+            c.groups_claim.is_empty() || c.groups_claim.len() > 128,
+            "groups_claim",
+            "Enter a groups claim name with at most 128 characters.",
+        ),
+        (
+            c.button_label.is_empty() || c.button_label.len() > 80,
+            "button_label",
+            "Enter a button label with at most 80 characters.",
+        ),
+        (
+            c.scopes.len() > 1024 || !c.scopes.split_whitespace().any(|s| s == "openid"),
+            "scopes",
+            "Enter scopes that include openid.",
+        ),
+    ];
+    if let Some((_, field, message)) = invalid.into_iter().find(|(bad, ..)| *bad) {
+        return field_error(field, message);
     }
     if !get("client_secret").is_empty() {
         c.client_secret = tryr!(st.secret_key.encrypt(&get("client_secret")));
     }
-    if c.enabled
-        && (c.client_id.is_empty() || c.client_id.len() > 512 || c.client_secret.is_empty())
-    {
-        return bad("Set the client ID and client secret before you enable Single sign-on.");
+    if c.enabled && (c.client_id.is_empty() || c.client_id.len() > 512) {
+        return field_error(
+            "client_id",
+            "Set the client ID before you enable Single sign-on.",
+        );
+    }
+    if c.enabled && c.client_secret.is_empty() {
+        return field_error(
+            "client_secret",
+            "Set the client secret before you enable Single sign-on.",
+        );
     }
     if !c.public_base_url.is_empty() {
-        let u = tryform!(url(&c.public_base_url));
+        let Ok(u) = url(&c.public_base_url) else {
+            return field_error(
+                "public_base_url",
+                "Enter the public base URL as an HTTP or HTTPS address.",
+            );
+        };
         if !matches!(u.path(), "" | "/") || u.query().is_some() {
-            return bad("Use the public base URL without a path or query.");
+            return field_error(
+                "public_base_url",
+                "Use the public base URL without a path or query.",
+            );
         }
         if let Err(e) = client(&c, &c.public_base_url).await {
-            return form_error(e);
+            return field_error("public_base_url", network_problem(&e));
         }
     } else if c.enabled {
-        return bad("Set the public base URL.");
+        return field_error("public_base_url", "Set the public base URL.");
     }
     if !c.issuer.is_empty() {
-        let u = tryform!(url(&c.issuer));
+        let Ok(u) = url(&c.issuer) else {
+            return field_error("issuer", "Enter the issuer as an HTTP or HTTPS address.");
+        };
         if u.query().is_some() {
-            return bad("The issuer URL cannot have a query.");
+            return field_error("issuer", "The issuer URL cannot have a query.");
         }
         if c.enabled
             && let Err(e) = discover(&c).await
         {
             tracing::warn!(error=%e,"OIDC discovery validation failed");
-            return bad("OIDC discovery failed. Check the issuer and network settings.");
+            return field_error("issuer", network_problem(&e));
         }
     } else if c.enabled {
-        return bad("Set the issuer URL.");
+        return field_error("issuer", "Set the issuer URL.");
     }
     tryr!(crate::settings::put(&st.db, SETTINGS, &tryr!(serde_json::to_string(&c))).await);
     st.dashboard
@@ -388,6 +428,16 @@ async fn save(
     *st.dashboard.oidc.discovery.lock().expect("OIDC discovery") = None;
     tryr!(audit(&st,&actor,"oidc.settings","Single sign-on settings saved.",json!({}),json!({"enabled":c.enabled,"jit":c.jit,"default_role":c.default_role,"mappings":c.mappings,"dashboard_https":c.dashboard_https})).await);
     saved("/admin/settings/oidc", "Single sign-on settings saved.")
+}
+/// Why the public base URL or the issuer cannot be used.
+fn network_problem(e: &anyhow::Error) -> &'static str {
+    if let Some(failure) = e.downcast_ref::<crate::secrets::Failure>() {
+        super::secrets::address_problem(failure.0)
+    } else if e.to_string() == "OIDC request failed" {
+        "Cannot connect to the issuer. Check the issuer URL and the network."
+    } else {
+        "OIDC discovery failed. Check the issuer and network settings."
+    }
 }
 fn failed(error: anyhow::Error) -> Response {
     // Error contexts below are static, or library validation codes. No response bodies or claims.
@@ -423,16 +473,31 @@ fn limited() -> Response {
         .insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
     response
 }
-async fn start(State(st): State<AppState>, peer: Peer, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct Start {
+    #[serde(default)]
+    next: String,
+}
+async fn start(
+    State(st): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<Start>,
+) -> Response {
     if !initiation_allowed(&st, peer, None) {
         return limited();
     }
-    match begin(&st, &headers, None).await {
+    match begin(&st, &headers, None, safe_next(&q.next)).await {
         Ok(r) => r,
         Err(e) => failed(e),
     }
 }
-async fn begin(st: &AppState, headers: &HeaderMap, link: Option<Link>) -> Result<Response> {
+async fn begin(
+    st: &AppState,
+    headers: &HeaderMap,
+    link: Option<Link>,
+    next: Option<&str>,
+) -> Result<Response> {
     let c = config(st).await?;
     ensure!(c.enabled, "OIDC disabled");
     let d = cached_discovery(st, &c).await?;
@@ -497,6 +562,7 @@ async fn begin(st: &AppState, headers: &HeaderMap, link: Option<Link>) -> Result
             config: c.fingerprint(),
             discovery: d,
             link,
+            next: next.map(str::to_owned),
         },
     );
     Ok((
@@ -527,7 +593,13 @@ async fn callback(
 }
 
 /// A new same-origin navigation sends Strict cookies after the IdP redirect chain.
-fn complete(target: &'static str) -> Response {
+fn complete(target: &str) -> Response {
+    // `safe_next` allows quotes and angle brackets.
+    let target = target
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     (
         [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")],
         Html(format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={target}\"><title>Sign-in complete - Tokomotive</title></head><body><h1>Sign-in complete</h1><p><a href=\"{target}\">Continue to Tokomotive</a></p></body></html>")),
@@ -654,7 +726,7 @@ async fn finish(st: &AppState, headers: &HeaderMap, q: Callback) -> Result<Respo
         json!({"method":"oidc"}),
     )
     .await?;
-    let mut response = complete("/admin");
+    let mut response = complete(p.next.as_deref().and_then(safe_next).unwrap_or("/admin"));
     response
         .headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&session)?);
@@ -901,6 +973,12 @@ async fn link(
     if actor.id != f.account_id && actor.role != "owner" {
         return page_error(StatusCode::FORBIDDEN, "You can link only your own account.");
     }
+    if !tryr!(config(&st).await).enabled {
+        return page_error(
+            StatusCode::UNAUTHORIZED,
+            "Single sign-on is not enabled. Ask an Owner to set it up.",
+        );
+    }
     if !initiation_allowed(&st, peer, Some(actor.id)) {
         return limited();
     }
@@ -922,6 +1000,7 @@ async fn link(
             account: f.account_id,
             session_hash: db::hash_key(&session_cookie(&headers).unwrap_or_default()),
         }),
+        None,
     )
     .await
     {
@@ -937,6 +1016,7 @@ struct AccountPage {
     username: String,
     enabled: bool,
     linked: i64,
+    local_login: bool,
 }
 async fn account_page(Admin(account): Admin, State(st): State<AppState>) -> Response {
     let c = tryr!(config(&st).await);
@@ -946,7 +1026,9 @@ async fn account_page(Admin(account): Admin, State(st): State<AppState>) -> Resp
             .fetch_one(&st.db)
             .await
     );
+    let local_login = tryr!(super::accounts::local_login(&st, account.id).await);
     render(AccountPage {
+        local_login: local_login.unwrap_or(false),
         base: Base::new(&st),
         id: account.id,
         username: account.username,

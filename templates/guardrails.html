@@ -8,17 +8,36 @@
 <p class="muted">A rule set is a list of rules. Attach rule sets to a Route, Team or Virtual Key. All attached rules apply. Block has priority over redact, then log. Rules also apply in Simple Mode and to cache hits.</p>
 <nav class="toc" aria-label="On this page"><ul>
 {%- for ed in forms %}{% if let Some(id) = ed.id %}<li><a href="#set-{{ id }}">{{ ed.title }}</a></li>{% endif %}{% endfor %}
-<li><a href="#set-new">Add a rule set</a></li>
-<li><a href="#guard-test">Test a rule</a></li>
+{% if !base.viewer %}<li><a href="#set-new">Add a rule set</a></li>
+<li><a href="#guard-test">Test a rule</a></li>{% endif %}
 </ul></nav>
-{% for ed in forms %}
+{% for ed in forms %}{% if ed.id.is_some() || !base.viewer %}
 <section class="panel stack guard-set" id="set-{{ ed.key }}" aria-labelledby="set-{{ ed.key }}-h">
-{% if ed.id.is_some() %}<h2 id="set-{{ ed.key }}-h">{{ ed.title }}</h2>{% else %}<h2 id="set-{{ ed.key }}-h">Add a rule set</h2>{% endif %}
+{% if ed.id.is_some() %}<h2 id="set-{{ ed.key }}-h">{{ ed.title }}{% if !ed.enabled %} <span class="tag">Disabled</span>{% endif %}</h2>{% else %}<h2 id="set-{{ ed.key }}-h">Add a rule set</h2>{% endif %}
+{%- if base.viewer %}
+<dl class="kv">
+<div><dt>Enabled</dt><dd>{% if ed.enabled %}Yes{% else %}No{% endif %}</dd></div>
+<div><dt>Text limit</dt><dd>{{ ed.max_text_bytes }} bytes</dd></div>
+<div><dt>External moderation host</dt><dd>{% if ed.hook_url.is_empty() %}None{% else %}{{ ed.hook_origin() }}{% endif %}</dd></div>
+<div><dt>Block if the external hook fails</dt><dd>{% if ed.fail_closed %}Yes{% else %}No{% endif %}</dd></div>
+</dl>
+<div class="scroll"><table aria-label="Rules of {{ ed.title }}">
+<thead><tr><th>Name</th><th>Kind</th><th>Action</th><th>Direction</th></tr></thead>
+<tbody>
+{%- for r in ed.rows %}{% if !r.extra %}
+<tr><td>{{ r.name }}</td>
+<td>{% if r.kind == "detector" %}Detector<div class="sub">{{ r.detector }}</div>{% else if r.kind == "regex" %}Regex<div class="sub"><code>{{ r.pattern }}</code></div>{% else %}Keywords<div class="sub">{{ r.words }}{% if r.whole_word %} (whole word){% endif %}{% if r.case_sensitive %} (case sensitive){% endif %}</div>{% endif %}</td>
+<td>{% if r.action == "block" %}Block the message{% else if r.action == "log" %}Log only{% else %}Redact the match{% endif %}</td>
+<td>{% if r.direction == "request" %}Requests only{% else if r.direction == "response" %}Responses only{% else %}Requests and responses{% endif %}</td></tr>
+{%- endif %}{% endfor %}
+</tbody></table></div>
+{%- endif %}
 <form action="/admin/guardrails" method="post" class="stack guard-form" data-key="{{ ed.key }}">
-{% if let Some(id) = ed.id %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+{% if let Some(id) = ed.id %}<input type="hidden" name="id" value="{{ id }}"><input type="hidden" name="expect" value="{{ ed.title }}">{% endif %}
 <div class="fields">
 <div class="field"><label for="g{{ ed.key }}-name">Rule set name</label><input id="g{{ ed.key }}-name" name="name" value="{{ ed.name }}" required maxlength="100" autocomplete="off"{% if ed.bad == "name" %} aria-invalid="true" autofocus aria-describedby="g{{ ed.key }}-err"{% endif %}></div>
 </div>
+<input type="hidden" name="enabled" value="off"><label class="check"><input type="checkbox" name="enabled" value="on"{% if ed.enabled %} checked{% endif %}>Enabled</label>
 <h3 id="g{{ ed.key }}-rules-h">Rules</h3>
 <p class="hint rules-hint">The rules run in this order. Each rule has a kind: a built-in Detector, a Regex pattern or a list of Keywords.</p>
 <div class="quick" role="group" aria-label="Quick start" data-js hidden><span class="muted">Quick start:</span>
@@ -56,24 +75,27 @@
 {%- if ed.attached.is_empty() %}
 <p class="empty">Not attached. The rules apply only after you attach the rule set.</p>
 {%- else %}
-<ul class="key-list" aria-labelledby="set-{{ id }}-att">{% for a in ed.attached %}<li><span>{{ a.target }}</span><form class="inline" method="post" action="/admin/guardrails/attachments/{{ a.id }}/delete" data-confirm="Delete the attachment {{ a.target }} of rule set {{ ed.title }}?"><button class="ghost danger">Delete<span class="vh"> attachment {{ a.target }}</span></button></form></li>{% endfor %}</ul>
+<ul class="key-list" aria-labelledby="set-{{ id }}-att">{% for a in ed.attached %}<li><span><a href="{{ a.href }}">{{ a.target }}</a></span><form class="inline" method="post" action="/admin/guardrails/attachments/{{ a.id }}/delete" data-confirm="Delete the attachment {{ a.target }} of rule set {{ ed.title }}?"><input type="hidden" name="expect" value="{{ ed.title }}"><button class="ghost danger">Delete<span class="vh"> attachment {{ a.target }}</span></button></form></li>{% endfor %}</ul>
 {%- endif %}
 <form action="/admin/guardrails/{{ id }}/attach" method="post" class="stack subform">
+<input type="hidden" name="expect" value="{{ ed.title }}">
 <p class="hint">Select one target. To add more targets, submit this form again.</p>
 <div class="fields">
 <div class="field"><label for="a{{ id }}-route">Route</label>{% call picker::entity("a{}-route"|format(id), "route_name", "", "routes", routes, "No Route", false) %}</div>
 <div class="field"><label for="a{{ id }}-team">Team</label>{% call picker::entity("a{}-team"|format(id), "team_name", "", "teams", teams, "No Team", false) %}</div>
-<div class="field"><label for="a{{ id }}-key">Virtual Key</label><select id="a{{ id }}-key" name="key_id"><option value="">No Virtual Key</option>{% for k in keys %}{% if k.revoked_at.is_none() %}<option value="{{ k.id }}">{{ k.user }} / {{ k.label }} (#{{ k.id }})</option>{% endif %}{% endfor %}</select></div>
+<div class="field"><label for="a{{ id }}-key">Virtual Key</label>{% call picker::entity_id("a{}-key"|format(id), "key_id", "", "keys", key_choices, "No Virtual Key", false) %}</div>
 </div>
 <button>Add attachment</button></form>
-<form action="/admin/guardrails/{{ id }}/delete" method="post" class="subform" data-confirm="Delete rule set {{ ed.title }} and its attachments?"><button class="danger ghost">Delete rule set</button></form>
+<form action="/admin/guardrails/{{ id }}/delete" method="post" class="subform" data-confirm="Delete rule set {{ ed.title }} and its attachments?"><input type="hidden" name="expect" value="{{ ed.title }}"><button class="danger ghost">Delete rule set</button></form>
 {%- endif %}
 </section>
-{% endfor %}
+{% endif %}{% endfor %}
+{% if !base.viewer %}
 <section class="panel stack" id="guard-test" aria-labelledby="guard-test-h"><h2 id="guard-test-h">Test a rule</h2>
 <p class="hint">Test a saved rule set on pasted text. The text and results are not stored. External hooks are not called.</p>
 {%- if forms.len() > 1 %}
 <form action="/admin/guardrails/test" method="post" hx-post="/admin/guardrails/test" hx-target="#guard-test-result" hx-swap="innerHTML" class="stack">
+{% for ed in forms %}{% if let Some(id) = ed.id %}<input type="hidden" name="expect_{{ id }}" value="{{ ed.title }}">{% endif %}{% endfor %}
 <div class="fields">
 <div class="field"><label for="test-set">Rule set</label><select id="test-set" name="set_id" required>{% for ed in forms %}{% if let Some(id) = ed.id %}<option value="{{ id }}">{{ ed.title }}</option>{% endif %}{% endfor %}</select></div>
 <div class="field"><label for="test-dir">Direction</label><select id="test-dir" name="direction"><option value="request">Request</option><option value="response">Response</option></select></div>
@@ -85,6 +107,7 @@
 <p class="empty">Add a rule set first.</p>
 {%- endif %}
 </section>
+{% endif %}
 <template id="guard-rule-tpl">{% call g::rule(tpl_ed, tpl_row, "__N__", detectors) %}</template>
 {% endblock %}
 {% block scripts %}
@@ -103,7 +126,10 @@
   const rows = list => [...list.children];
   const field = (li, name) => li.querySelector(`[name$="[${name}]"]`);
   const nameOf = li => field(li, 'name').value.trim();
-  const blank = li => ['name', 'detector', 'pattern', 'words'].every(n => !field(li, n).value.trim());
+  const KIND_FIELD = { detector: 'detector', regex: 'pattern', keywords: 'words' };
+  const kindOf = li => li.querySelector('input[type=radio]:checked')?.value || 'detector';
+  // As the server: only the name and the field of the selected kind count.
+  const blank = li => !nameOf(li) && !field(li, KIND_FIELD[kindOf(li)]).value.trim();
   const describe = (li, n, total) => {
     const name = nameOf(li);
     const who = name ? `rule ${n} (${name})` : `rule ${n}`;
@@ -135,9 +161,12 @@
     });
   };
   const showKind = li => {
-    const checked = li.querySelector('input[type=radio]:checked');
-    const kind = checked ? checked.value : 'detector';
-    li.querySelectorAll('.kind-panel').forEach(p => { p.hidden = p.dataset.kind !== kind; });
+    const kind = kindOf(li);
+    li.querySelectorAll('.kind-panel').forEach(p => {
+      p.hidden = p.dataset.kind !== kind;
+      // A disabled control is not submitted: it cannot fill an empty row.
+      p.querySelectorAll('input, select, textarea').forEach(c => { c.disabled = p.hidden; });
+    });
   };
   const about = sel => {
     const o = sel.selectedOptions[0];
@@ -156,6 +185,7 @@
     const li = t.content.firstElementChild;
     list.append(li);
     prepare(li);
+    showKind(li);
     refresh(form);
     return li;
   };
@@ -226,6 +256,10 @@
     if (t.type === 'radio') { showKind(li); }
     if (t.hasAttribute('data-detector')) { about(t); }
   });
+  // An old test result does not describe the changed input.
+  ['input', 'change'].forEach(type => document.addEventListener(type, e => {
+    if (e.target.closest('#guard-test form')) { document.getElementById('guard-test-result').replaceChildren(); }
+  }));
   document.addEventListener('input', e => {
     if (e.target.hasAttribute('data-rule-name')) { refresh(e.target.closest('form')); }
   });

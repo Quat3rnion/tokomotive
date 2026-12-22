@@ -38,31 +38,47 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.threshold.is_finite() && (0.0..=1.0).contains(&self.threshold),
-            "Semantic similarity must be between 0 and 1."
-        );
-        anyhow::ensure!(
-            (1..=5000).contains(&self.max_vectors),
-            "Semantic search limit must be between 1 and 5000."
-        );
-        anyhow::ensure!(
-            (1..=1_000_000).contains(&self.max_chars),
-            "Semantic input limit must be between 1 and 1000000 characters."
-        );
-        anyhow::ensure!(
-            (1..=60_000).contains(&self.timeout_ms),
-            "Semantic timeout must be between 1 and 60000 milliseconds."
-        );
-        anyhow::ensure!(
-            self.ttl_secs > 0,
-            "Semantic lifetime must be at least 1 second."
-        );
-        anyhow::ensure!(
-            !self.enabled || !self.embedding_model.trim().is_empty(),
-            "Choose a semantic embedding model."
-        );
-        Ok(())
+        self.check()
+            .map_err(|(_, message)| anyhow::anyhow!(message))
+    }
+    /// The first invalid setting: its Route form field and a message.
+    pub fn check(&self) -> std::result::Result<(), (&'static str, &'static str)> {
+        let checks = [
+            (
+                self.threshold.is_finite() && (0.0..=1.0).contains(&self.threshold),
+                "semantic_threshold",
+                "Semantic similarity must be between 0 and 1.",
+            ),
+            (
+                (1..=5000).contains(&self.max_vectors),
+                "semantic_max_vectors",
+                "Semantic search limit must be between 1 and 5000.",
+            ),
+            (
+                (1..=1_000_000).contains(&self.max_chars),
+                "semantic_max_chars",
+                "Semantic input limit must be between 1 and 1000000 characters.",
+            ),
+            (
+                (1..=60_000).contains(&self.timeout_ms),
+                "semantic_timeout_ms",
+                "Semantic timeout must be between 1 and 60000 milliseconds.",
+            ),
+            (
+                self.ttl_secs > 0,
+                "semantic_ttl_secs",
+                "Semantic lifetime must be at least 1 second.",
+            ),
+            (
+                !self.enabled || !self.embedding_model.trim().is_empty(),
+                "semantic_embedding_model",
+                "Choose a semantic embedding model.",
+            ),
+        ];
+        match checks.into_iter().find(|(ok, ..)| !ok) {
+            Some((_, field, message)) => Err((field, message)),
+            None => Ok(()),
+        }
     }
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

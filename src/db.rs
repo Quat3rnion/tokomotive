@@ -300,6 +300,72 @@ pub async fn update_model(db: &Db, id: i64, provider: &str, aliases: &[String]) 
     Ok(())
 }
 
+/// Change a Model's name. Virtual Keys store allowed Models by name, so
+/// their lists change in the same transaction. `keep` names stay as they
+/// are because they also mean something else (a Route).
+pub async fn rename_model(db: &Db, id: i64, old: &str, new: &str, keep: bool) -> Result<()> {
+    let mut tx = begin_write(db, "model_rename").await?;
+    sqlx::query("UPDATE models SET name = ? WHERE id = ?")
+        .bind(new)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if !keep {
+        sqlx::query(
+            "UPDATE virtual_keys SET allowed_models =
+               (SELECT json_group_array(CASE WHEN value = ?1 THEN ?2 ELSE value END)
+                FROM json_each(allowed_models))
+             WHERE json_valid(allowed_models)
+               AND EXISTS(SELECT 1 FROM json_each(allowed_models) WHERE value = ?1)",
+        )
+        .bind(old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What still needs a Model, apart from Routes: a sentence part, or `None`.
+pub async fn model_use(db: &Db, id: i64) -> Result<Option<&'static str>> {
+    let (ledger, batch, team): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM ledger WHERE model_id = ?1),
+           EXISTS(SELECT 1 FROM batch_jobs b, json_tree(b.snapshot_json) j
+                  WHERE b.accounted = 0 AND j.key = 'model_id' AND j.atom = ?1),
+           EXISTS(SELECT 1 FROM cards c WHERE c.model_id = ?1 AND c.kind = 'price'
+                  AND c.team_id IS NOT NULL AND c.spec != 'null'
+                  AND c.id = (SELECT MAX(c2.id) FROM cards c2 WHERE c2.model_id = c.model_id
+                              AND c2.team_id = c.team_id AND c2.kind = 'price'))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(if ledger {
+        Some("has Ledger Entries, so it stays for the records. Rename it instead.")
+    } else if batch {
+        Some("has a Batch job that is not accounted yet. Delete it after the job ends.")
+    } else if team {
+        Some("has a Team override. Remove the override first.")
+    } else {
+        None
+    })
+}
+
+/// Delete a Model with its Card Versions and price alerts.
+pub async fn delete_model(db: &Db, id: i64) -> Result<()> {
+    let mut tx = begin_write(db, "model_delete").await?;
+    for sql in [
+        "DELETE FROM models_dev_alerts WHERE model_id = ?",
+        "DELETE FROM cards WHERE model_id = ?",
+        "DELETE FROM models WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn add_cost_card(db: &Db, model_id: i64, rates: &CardRates) -> Result<i64> {
     add_card(db, model_id, None, "cost", serde_json::to_string(rates)?).await
 }
@@ -631,9 +697,19 @@ pub async fn insert_entry(db: &Db, e: &NewEntry) -> Result<Option<i64>> {
 }
 
 pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntry) -> Result<i64> {
+    insert_entry_as(tx, e, "").await
+}
+
+/// The Ledger row. `refs` are the Model, Cost Card and Price Card ids.
+async fn insert_row(
+    tx: &mut sqlx::SqliteConnection,
+    e: &NewEntry,
+    refs: [Option<i64>; 3],
+) -> sqlx::Result<i64> {
     let u = &e.usage;
     let q = &e.quote;
-    let id = sqlx::query(
+    let [model_id, cost_card_id, price_card_id] = refs;
+    Ok(sqlx::query(
         "INSERT INTO ledger(ts_ms, user_id, key_id, team_id, provider, endpoint, requested_model, model, model_id, status, streamed,
             input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros, price_micros, cost_card_id, price_card_id,
             unpriced, estimated, latency_ms, ttft_ms, client_aborted, image_input, image_output, provider_key, attempts, subscription, reported_cost_micros, session_affinity, service_units, cache_hit)
@@ -647,7 +723,7 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(&e.endpoint)
     .bind(&e.requested_model)
     .bind(&e.model)
-    .bind(q.model_id)
+    .bind(model_id)
     .bind(e.status as i64)
     .bind(e.streamed)
     .bind(u.input)
@@ -657,8 +733,8 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(u.cache_write_1h)
     .bind(q.cost_micros)
     .bind(q.price_micros)
-    .bind(q.cost_card_id)
-    .bind(q.price_card_id)
+    .bind(cost_card_id)
+    .bind(price_card_id)
     .bind(q.unpriced)
     .bind(e.estimated)
     .bind(e.latency_ms)
@@ -675,7 +751,38 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(e.cache_hit)
     .execute(&mut *tx)
     .await?
-    .last_insert_rowid();
+    .last_insert_rowid())
+}
+
+/// `request` identifies the entry in the log.
+pub(crate) async fn insert_entry_as(
+    tx: &mut sqlx::SqliteConnection,
+    e: &NewEntry,
+    request: &str,
+) -> Result<i64> {
+    let u = &e.usage;
+    let q = &e.quote;
+    let refs = [q.model_id, q.cost_card_id, q.price_card_id];
+    let id = match insert_row(tx, e, refs).await {
+        // The Model was deleted after the request resolved it. The amounts
+        // are frozen on the entry (ADR 0002), so keep them and drop the links.
+        // A failed statement leaves the transaction usable.
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|d| d.is_foreign_key_violation()) =>
+        {
+            let id = insert_row(tx, e, [None; 3]).await?;
+            tracing::warn!(
+                request_id = %request,
+                ledger_id = id,
+                model = q.model_name.as_deref().unwrap_or_default(),
+                "the Model or a Card of this Ledger Entry no longer exists; written without the references"
+            );
+            id
+        }
+        inserted => inserted?,
+    };
 
     if e.semantic_cache_hit || e.semantic_cache_embed {
         sqlx::query("UPDATE ledger SET semantic_cache_hit=?,semantic_cache_embed=? WHERE id=?")
@@ -879,13 +986,24 @@ const TOTALS_COLS: &str = "IFNULL(SUM(requests),0) AS requests, IFNULL(SUM(error
     IFNULL(SUM(image_input),0) AS image_input, IFNULL(SUM(image_output),0) AS image_output,
     IFNULL(SUM(service_units),0) AS service_units";
 
+/// The hourly rollup from `?1` (Unix seconds) on. A rollup row holds a whole
+/// hour, so the part of the first hour after `?1` comes from the Ledger.
+const HOURS_SINCE: &str = "(
+    SELECT hour, requests, errors, input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros,
+           price_micros, latency_ms_sum, ttft_ms_sum, ttft_count, image_input, image_output, service_units
+      FROM rollup_hourly WHERE hour >= ((?1 + 3599) / 3600) * 3600
+    UNION ALL
+    SELECT (?1 / 3600) * 3600, 1, status >= 400, input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros,
+           price_micros, latency_ms, IFNULL(ttft_ms, 0), ttft_ms IS NOT NULL, image_input, image_output, service_units
+      FROM ledger WHERE ts_ms >= ?1 * 1000 AND ts_ms < ((?1 + 3599) / 3600) * 3600000)";
+
 pub async fn totals_since(db: &Db, since_s: i64) -> Result<Totals> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {TOTALS_COLS} FROM rollup_hourly WHERE hour >= ?"
-    ))
-    .bind(since_s)
-    .fetch_one(db)
-    .await?)
+    Ok(
+        sqlx::query_as(&format!("SELECT {TOTALS_COLS} FROM {HOURS_SINCE}"))
+            .bind(since_s)
+            .fetch_one(db)
+            .await?,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -898,10 +1016,10 @@ pub struct Bucket {
 /// Totals per bucket (bucket size in seconds, a multiple of 3600).
 pub async fn series(db: &Db, since_s: i64, bucket_s: i64) -> Result<Vec<Bucket>> {
     Ok(sqlx::query_as(&format!(
-         "SELECT (hour / ?1) * ?1 AS bucket, {TOTALS_COLS} FROM rollup_hourly WHERE hour >= ?2 GROUP BY bucket ORDER BY bucket LIMIT 200"
+         "SELECT (hour / ?2) * ?2 AS bucket, {TOTALS_COLS} FROM {HOURS_SINCE} GROUP BY bucket ORDER BY bucket LIMIT 200"
     ))
-    .bind(bucket_s)
     .bind(since_s)
+    .bind(bucket_s)
     .fetch_all(db)
     .await?)
 }
@@ -930,7 +1048,7 @@ pub async fn by_user(db: &Db, since_s: i64) -> Result<Vec<Group>> {
 }
 
 pub async fn by_team(db: &Db, since_s: i64) -> Result<Vec<Group>> {
-    grouped_ledger(db, since_s, "IFNULL(t.name, '(no team)')", "u.team_id").await
+    grouped_ledger(db, since_s, "IFNULL(t.name, '(no team)')", "l.team_id").await
 }
 
 pub async fn by_provider(db: &Db, since_s: i64) -> Result<Vec<Group>> {
@@ -954,7 +1072,7 @@ pub async fn usage_page(
 ) -> Result<Vec<Group>> {
     let (key, group) = match group {
         "user" => ("u.name", "u.id"),
-        "team" => ("IFNULL(t.name, '(no team)')", "u.team_id"),
+        "team" => ("IFNULL(t.name, '(no team)')", "l.team_id"),
         "provider" => ("l.provider", "l.provider"),
         _ => (
             "COALESCE(m.name, l.model, l.requested_model, '')",
@@ -965,7 +1083,8 @@ pub async fn usage_page(
         "key" | "errors" | "input" | "output" | "cost_micros" | "price_micros" | "attempts"
         | "retried" => sort,
         "latency" => "(latency_ms_sum * 1.0 / requests)",
-        "profit" => "(price_micros - cost_micros)",
+        // Aggregates: a bare column name here is one row of the group.
+        "profit" => "(SUM(l.price_micros) - SUM(l.cost_micros))",
         _ => "requests",
     };
     grouped_page(
@@ -1002,12 +1121,13 @@ async fn grouped_page(
             SUM(l.cost_micros) AS cost_micros, SUM(l.price_micros) AS price_micros,
             SUM(l.latency_ms) AS latency_ms_sum, IFNULL(SUM(l.ttft_ms),0) AS ttft_ms_sum,
             COUNT(l.ttft_ms) AS ttft_count, SUM(l.attempts) AS attempts, SUM(l.attempts > 1) AS retried
-         FROM ledger l INDEXED BY ledger_ts JOIN users u ON u.id = l.user_id LEFT JOIN teams t ON t.id = u.team_id
+         FROM ledger l INDEXED BY ledger_ts JOIN users u ON u.id = l.user_id LEFT JOIN teams t ON t.id = l.team_id
          LEFT JOIN models m ON m.id = l.model_id
-           WHERE l.ts_ms >= ? * 1000 AND (? IS NULL OR l.model = ? OR l.requested_model = ?)
+           WHERE l.ts_ms >= ? * 1000 AND (? IS NULL OR l.model = ? OR l.requested_model = ? OR m.name = ?)
            GROUP BY {group} ORDER BY {sort} {direction}, key ASC, {group} ASC LIMIT ? OFFSET ?"
     ))
     .bind(since_s)
+    .bind(model)
     .bind(model)
     .bind(model)
     .bind(model)
@@ -1075,11 +1195,13 @@ pub struct KeyRow {
     pub created_at: i64,
     pub rpm_limit: Option<i64>,
     pub tpm_limit: Option<i64>,
+    /// The Proxy refuses the keys of a disabled User.
+    pub user_disabled: bool,
 }
 
 pub async fn list_keys(db: &Db) -> Result<Vec<KeyRow>> {
     Ok(sqlx::query_as(
-        "SELECT k.capture_bodies, k.id, u.name AS user, k.prefix, k.label, k.allowed_models, k.allowed_providers, k.revoked_at, k.last_used_at, k.created_at, k.rpm_limit, k.tpm_limit
+        "SELECT k.capture_bodies, k.id, u.name AS user, k.prefix, k.label, k.allowed_models, k.allowed_providers, k.revoked_at, k.last_used_at, k.created_at, k.rpm_limit, k.tpm_limit, u.disabled AS user_disabled
          FROM virtual_keys k JOIN users u ON u.id = k.user_id ORDER BY k.revoked_at IS NOT NULL, u.name, k.id LIMIT 200",
     )
     .fetch_all(db)
@@ -1136,6 +1258,12 @@ pub struct LedgerRow {
     pub provider_key: Option<i64>,
     pub attempts: i64,
     pub session_affinity: Option<String>,
+    /// The recorded end of the Provider Key that served the request.
+    #[serde(skip_serializing)]
+    pub key_last4: Option<String>,
+    /// The hook request id, when a hook ran for the request.
+    #[serde(skip_serializing)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1213,7 +1341,7 @@ pub async fn ledger_page(db: &Db, q: &LedgerQuery) -> Result<Vec<LedgerRow>> {
 pub(crate) const LEDGER_SELECT: &str = "SELECT COALESCE((SELECT group_concat(label, ', ') FROM (SELECT DISTINCT CASE WHEN outcome='modified' THEN 'modified by hook '||hook WHEN outcome LIKE 'rejected%' THEN 'rejected by hook '||hook ELSE hook||': '||outcome END AS label FROM hook_calls WHERE ledger_id=l.id AND stage!='event' ORDER BY id)), '') AS hook_summary, l.user_id, (SELECT label FROM virtual_keys k WHERE k.id=l.key_id) AS key_label, COALESCE((SELECT rule_names FROM guardrail_events g WHERE g.ledger_id=l.id),'') AS guardrail_rules, EXISTS(SELECT 1 FROM captured_bodies c WHERE c.ledger_id=l.id) AS captured, l.id, l.ts_ms, u.name AS user, l.provider, l.endpoint, l.requested_model, l.model, l.status, l.streamed,
             l.input, l.output, l.cache_read, l.cache_write_5m, l.cache_write_1h, l.cost_micros, l.price_micros,
             l.unpriced, l.estimated, l.latency_ms, l.ttft_ms, l.client_aborted,
-            l.image_input, l.image_output, l.service_units, l.provider_key, l.attempts, l.reported_cost_micros, l.session_affinity, l.cache_hit, l.semantic_cache_hit, l.semantic_cache_embed, l.route_rule,l.route_rule_name,l.canary_side
+            l.image_input, l.image_output, l.service_units, l.provider_key, l.attempts, l.reported_cost_micros, l.session_affinity, l.cache_hit, l.semantic_cache_hit, l.semantic_cache_embed, l.route_rule,l.route_rule_name,l.canary_side, (SELECT key_last4 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider=l.provider AND a.provider_key=l.provider_key AND a.skip_reason='' ORDER BY a.attempt_index DESC LIMIT 1) AS key_last4, (SELECT request_id FROM hook_calls WHERE ledger_id=l.id ORDER BY id LIMIT 1) AS request_id
          FROM ledger l JOIN users u ON u.id = l.user_id WHERE l.id > 0";
 
 /// One extra row is private lookahead, never rendered or returned in an API list.
@@ -1243,7 +1371,10 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
         b.push(" AND EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.error_class=").push_bind(v.clone()).push(")");
     }
     if let Some(v) = q.provider_key {
-        b.push(" AND EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider_key=").push_bind(v).push(")");
+        // Batch and spooled entries have no attempt rows: use the recorded key.
+        b.push(" AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider_key=").push_bind(v)
+            .push(") OR (l.provider_key=").push_bind(v)
+            .push(" AND NOT EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id)))");
     }
     if let Some(v) = q.has_retries {
         b.push(if v {
@@ -1260,7 +1391,9 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
             .push_bind(v.clone())
             .push(" OR l.requested_model = ")
             .push_bind(v.clone())
-            .push(")");
+            .push(" OR l.model_id IN (SELECT id FROM models WHERE name = ")
+            .push_bind(v.clone())
+            .push("))");
     }
     if let Some(v) = q.from_ms {
         b.push(" AND l.ts_ms >= ").push_bind(v);
@@ -1281,6 +1414,14 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
     })
     .push_bind(q.limit.clamp(1, 201));
     Ok(b.build_query_as().fetch_all(db).await?)
+}
+
+/// One Ledger Entry by its number.
+pub(crate) async fn ledger_entry(db: &Db, id: i64) -> Result<Option<LedgerRow>> {
+    Ok(sqlx::query_as(&format!("{LEDGER_SELECT} AND l.id=?"))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
 }
 
 /// The Model names of Unpriced Entries, most frequent first.
@@ -1375,7 +1516,7 @@ pub async fn keys_page(
     revoked: bool,
 ) -> Result<Page<KeyRow>> {
     let mut b = sqlx::QueryBuilder::new(
-        "SELECT k.capture_bodies,k.id,u.name AS user,k.prefix,k.label,k.allowed_models,k.allowed_providers,k.revoked_at,k.last_used_at,k.created_at,k.rpm_limit,k.tpm_limit FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE ",
+        "SELECT k.capture_bodies,k.id,u.name AS user,k.prefix,k.label,k.allowed_models,k.allowed_providers,k.revoked_at,k.last_used_at,k.created_at,k.rpm_limit,k.tpm_limit,u.disabled AS user_disabled FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE ",
     );
     b.push(if revoked {
         "k.revoked_at IS NOT NULL"
@@ -1389,6 +1530,9 @@ pub async fn keys_page(
         .push_bind(q.q.clone())
         .push(")) > 0 OR instr(lower(u.name),lower(")
         .push_bind(q.q.clone())
+        .push(")) > 0 OR instr(lower(k.prefix),lower(")
+        // The page shows the prefix with "…", so a copied one may have it.
+        .push_bind(q.q.trim_end_matches('…').to_owned())
         .push(")) > 0)");
     q.keyset(&mut b, "k.id");
     Ok(Page::new(
@@ -1396,6 +1540,21 @@ pub async fn keys_page(
         q,
         |r: &KeyRow| r.id,
     ))
+}
+
+/// How many revoked keys match the User filter and the search text.
+pub async fn revoked_key_count(db: &Db, search: &str, user: Option<i64>) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM virtual_keys k JOIN users u ON u.id=k.user_id
+         WHERE k.revoked_at IS NOT NULL AND (?1 IS NULL OR k.user_id=?1)
+           AND (instr(lower(k.label),lower(?2))>0 OR instr(lower(u.name),lower(?2))>0
+                OR instr(lower(k.prefix),lower(?3))>0)",
+    )
+    .bind(user)
+    .bind(search)
+    .bind(search.trim_end_matches('…'))
+    .fetch_one(db)
+    .await?)
 }
 
 pub async fn override_teams_page(db: &Db, model: i64, q: &PageQuery) -> Result<Page<TeamRow>> {
@@ -1450,6 +1609,8 @@ pub struct Suggestion {
 pub struct ControlChoice {
     pub name: String,
     pub subscription: bool,
+    /// A sign-in Provider that is not a subscription. It also needs access.
+    pub oauth: bool,
 }
 
 impl ControlChoice {
@@ -1462,11 +1623,11 @@ impl ControlChoice {
 pub async fn small_choices(db: &Db, kind: &str) -> Result<Option<Vec<ControlChoice>>> {
     let sql = match kind {
         "providers" => {
-            "SELECT name,auth IN ('chatgpt','claude','codex','github_copilot','qwen_code','kimi_code','gemini_cli') AS subscription FROM providers ORDER BY name LIMIT 31"
+            "SELECT name,auth IN ('chatgpt','claude','codex','github_copilot','qwen_code','kimi_code','gemini_cli') AS subscription,auth IN ('hugging_face','entra','google_vertex') AS oauth FROM providers ORDER BY name LIMIT 31"
         }
-        "teams" => "SELECT name,0 AS subscription FROM teams ORDER BY name LIMIT 31",
-        "routes" => "SELECT name,0 AS subscription FROM routes ORDER BY name LIMIT 31",
-        "users" => "SELECT name,0 AS subscription FROM users ORDER BY name LIMIT 31",
+        "teams" => "SELECT name,0 AS subscription,0 AS oauth FROM teams ORDER BY name LIMIT 31",
+        "routes" => "SELECT name,0 AS subscription,0 AS oauth FROM routes ORDER BY name LIMIT 31",
+        "users" => "SELECT name,0 AS subscription,0 AS oauth FROM users ORDER BY name LIMIT 31",
         _ => anyhow::bail!("unsupported control choices"),
     };
     let choices: Vec<ControlChoice> = sqlx::query_as(sql).fetch_all(db).await?;

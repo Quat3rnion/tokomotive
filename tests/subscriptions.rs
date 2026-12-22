@@ -757,7 +757,15 @@ async fn dashboard_creates_subscription_and_edits_provider_access_without_secret
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    let html = r.text().await.unwrap();
+    let html = c
+        .get(format!("{url}/admin/keys"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(html.contains("name=\"allowed_providers\""));
     let keys = db::list_keys(&st.db).await.unwrap();
     let id = keys[0].id;
@@ -771,7 +779,7 @@ async fn dashboard_creates_subscription_and_edits_provider_access_without_secret
     let r = c
         .post(format!("{url}/admin/keys/{id}/providers"))
         .header("cookie", &cookie)
-        .form(&Vec::<(String, String)>::new())
+        .form(&[("clear_providers", "on")])
         .send()
         .await
         .unwrap();

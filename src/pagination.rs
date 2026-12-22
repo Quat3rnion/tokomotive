@@ -96,6 +96,8 @@ pub struct Pager {
     pub prev: Option<String>,
     pub shown: usize,
     pub search: String,
+    /// Label of the search field (search.html).
+    pub search_label: &'static str,
     pub filters: Vec<(String, String)>,
 }
 
@@ -135,7 +137,14 @@ impl Pager {
             .filter(|(k, _)| {
                 matches!(
                     k.as_ref(),
-                    "team" | "user" | "limit" | "range" | "group" | "sort" | "direction"
+                    "team"
+                        | "user"
+                        | "user_id"
+                        | "limit"
+                        | "range"
+                        | "group"
+                        | "sort"
+                        | "direction"
                 )
             })
             .take(20)
@@ -153,6 +162,7 @@ impl Pager {
                 .map(|id| link(uri, &[("after", None), ("before", Some(id.to_string()))])),
             shown: page.items.len(),
             search: q.q.clone(),
+            search_label: "Name search",
             filters: Self::filters(uri),
         }
     }
@@ -167,6 +177,7 @@ impl Pager {
             prev: (n > 1).then(|| link(uri, &[("page", Some((n - 1).to_string()))])),
             shown: fetched.min(q.limit() as usize),
             search: q.q.clone(),
+            search_label: "Name search",
             filters: Self::filters(uri),
         }
     }

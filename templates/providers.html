@@ -21,11 +21,12 @@
 {% block content %}
 <div class="toolbar np-top">
   <h1>Providers</h1>
-  {% if any_provider %}<div class="end"><button type="button" class="np-open" data-toggle="add-provider-panel" aria-expanded="{% if add_open %}true{% else %}false{% endif %}" aria-controls="add-provider-panel" data-js hidden><svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Add a Provider</button></div>{% endif %}
+  {% if any_provider && !base.viewer %}<div class="end"><button type="button" class="np-open" data-toggle="add-provider-panel" aria-expanded="{% if add_open %}true{% else %}false{% endif %}" aria-controls="add-provider-panel" data-js hidden><svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Add a Provider</button></div>{% endif %}
 </div>
 <p class="muted">A Provider is an upstream API, such as OpenAI or Anthropic. The Proxy sends requests to it with its Provider Keys or a subscription. Clients never see these credentials.</p>
-{% if !any_provider %}<p class="empty">No Providers yet. Add the first one here. Then add Models or a Route, a User and a Virtual Key.</p>{% endif %}
+{% if !any_provider %}<p class="empty">{% if base.viewer %}No Providers yet. An Admin or an Owner can add one.{% else %}No Providers yet. Add the first one here. Then add Models or a Route, a User and a Virtual Key.{% endif %}</p>{% endif %}
 
+{% if !base.viewer %}
 <section class="panel np"{% if any_provider && !add_open %} data-collapse{% endif %} id="add-provider-panel" aria-labelledby="add-provider-h">
   <h2 id="add-provider-h" tabindex="-1">Add a Provider</h2>
   <div id="np-choose"{% if !add_html.is_empty() %} hidden{% endif %}>
@@ -45,6 +46,7 @@
   </div>
   <div id="np-guided">{{ add_html|safe }}</div>
 </section>
+{% endif %}
 
 {% if any_provider %}{% include "search.html" %}{% endif %}
 {% if any_provider && providers.is_empty() %}<p class="empty">No Provider matches the search.</p>{% endif %}
@@ -54,13 +56,16 @@
   <div class="toolbar">
     <h2 id="p-{{ p.name }}-h">{{ p.name }} <span class="tag{% if p.auth != "api_key" %} info{% endif %}">{{ p.auth_label }}</span></h2>
     <div class="end">
-      <form class="inline" method="post" action="/admin/providers/{{ p.name }}/delete" data-confirm="Delete Provider {{ p.name }}? Routes and Models that use it must be changed first. You cannot undo this."><button class="danger" aria-label="Delete Provider {{ p.name }}">Delete provider</button></form>
+      <button type="button" class="ghost" data-copy="{{ p.name }}" aria-label="Copy name of {{ p.name }}">Copy name</button>
+      <a href="/admin/ledger?provider={{ p.name }}" aria-label="Ledger of {{ p.name }}">Ledger</a>
+      <a href="/admin/routes">Routes</a>
+      {% if base.owner || !p.reference_backed %}<form class="inline" method="post" action="/admin/providers/{{ p.name }}/delete" data-confirm="Delete Provider {{ p.name }}? Routes and Models that use it must be changed first. You cannot undo this."><button class="danger" aria-label="Delete Provider {{ p.name }}">Delete provider</button></form>{% endif %}
     </div>
   </div>
 
   {% if p.added %}<div class="notice np-next" role="status" tabindex="-1" data-added>
     <p><strong>{{ p.added_message }}</strong></p>
-    <p>Next step: {% if p.auth == "api_key" && p.kind != "bedrock" && p.kind != "cohere" %}test the connection. Then {% else if p.status.is_some() %}sign in below if it is not connected. Then {% endif %}<a href="/admin/models?provider={{ p.name }}#add-model-h">add a Model</a> or <a href="/admin/routes">a Route</a> that uses {{ p.name }}.{% if p.auth != "api_key" %} Give each Virtual Key that needs it Provider Access on <a href="/admin/keys">Keys</a>.{% endif %}</p>
+    <p>Next step: {% if p.auth == "api_key" && p.kind != "bedrock" && p.kind != "cohere" %}test the connection. Then {% else if p.status.is_some() %}sign in below if it is not connected. Then {% endif %}<a href="/admin/models?provider={{ p.name }}#add-model-h">add a Model</a> or <a href="/admin/routes#add-route-h">a Route</a> that uses {{ p.name }}.{% if p.auth != "api_key" %} Give each Virtual Key that needs it Provider Access on <a href="/admin/keys">Keys</a>.{% endif %}</p>
     {% if p.auth == "api_key" && p.kind != "bedrock" && p.kind != "cohere" %}<form method="post" action="/admin/providers/{{ p.name }}/test" hx-post="/admin/providers/{{ p.name }}/test" hx-target="find .test-result" hx-swap="innerHTML" class="row test-form" hx-on::before-request="this.querySelector('.test-result').textContent=''">
       <button data-busy="Testing..." aria-label="Test connection of {{ p.name }} now">Test connection</button>
       <div class="test-result" role="status"></div>
@@ -68,18 +73,32 @@
     </form>{% endif %}
   </div>{% endif %}
 
+  {% if base.viewer %}
+  <dl class="kv">
+    <div><dt>Base URL</dt><dd><code class="url">{{ p.base_url }}</code></dd></div>
+    <div><dt>API format</dt><dd>{% if p.kind == "openai" %}OpenAI{% else if p.kind == "anthropic" %}Anthropic{% else if p.kind == "gemini" %}Gemini{% else if p.kind == "bedrock" %}AWS Bedrock{% else %}Cohere{% endif %}</dd></div>
+    <div><dt>Default model</dt><dd>{% if p.default_model.is_empty() %}None{% else %}{{ p.default_model }}{% endif %}</dd></div>
+    <div><dt>Priority</dt><dd>{% if p.priority.is_empty() %}0{% else %}{{ p.priority }}{% endif %}</dd></div>
+    {% if p.auth == "api_key" %}<div><dt>Key Pool strategy</dt><dd>{% if p.key_strategy == "quota" %}Quota{% else %}Round robin{% endif %}</dd></div>{% endif %}
+    {% if p.auth == "google_vertex" %}<div><dt>Project ID</dt><dd>{{ p.project_id }}</dd></div><div><dt>Region</dt><dd>{{ p.region }}</dd></div>{% endif %}
+    <div><dt>Egress proxy</dt><dd>{{ p.proxy_label }}</dd></div>
+    {% for f in p.limit_fields() %}<div><dt>{{ f.label }}</dt><dd>{% if f.value.is_empty() %}Inherit{% else %}{{ f.value }}{% endif %}</dd></div>{% endfor %}
+    <div><dt>Backoff jitter</dt><dd>{% if p.jitter() == "true" %}On{% else if p.jitter() == "false" %}Off{% else %}Inherit{% endif %}</dd></div>
+  </dl>
+  {% endif %}
+
   <form method="post" action="/admin/providers/{{ p.name }}" class="stack" aria-label="Edit Provider {{ p.name }}">
     <input type="hidden" name="auth" value="{{ p.auth }}">
     <input type="hidden" name="model_provider" value="{{ p.name }}">
     <div class="row">
       <div class="field"><label for="p-{{ p.name }}-name">Name</label><input id="p-{{ p.name }}-name" name="name" value="{{ p.name }}" required autocomplete="off" spellcheck="false" aria-describedby="p-{{ p.name }}-name-help"><p class="hint" id="p-{{ p.name }}-name-help">Renaming changes the name that Routes, Models and clients use.</p></div>
-      <div class="field"><label for="p-{{ p.name }}-kind">API format</label>{% if p.auth == "api_key" || p.auth == "github_copilot" || p.auth == "kimi_code" %}<select id="p-{{ p.name }}-kind" name="kind"><option value="openai"{% if p.kind == "openai" %} selected{% endif %}>OpenAI</option><option value="anthropic"{% if p.kind == "anthropic" %} selected{% endif %}>Anthropic</option>{% if p.auth == "api_key" %}<option value="gemini"{% if p.kind == "gemini" %} selected{% endif %}>Gemini</option><option value="bedrock"{% if p.kind == "bedrock" %} selected{% endif %}>AWS Bedrock</option><option value="cohere"{% if p.kind == "cohere" %} selected{% endif %}>Cohere</option>{% endif %}</select>{% else %}<input id="p-{{ p.name }}-kind" value="{% if p.kind == "openai" %}OpenAI{% else if p.kind == "gemini" %}Gemini{% else %}Anthropic{% endif %}" readonly aria-describedby="p-{{ p.name }}-fixed"><input type="hidden" name="kind" value="{{ p.kind }}">{% endif %}</div>
+      <div class="field"><label for="p-{{ p.name }}-kind">API format</label>{% if p.kind == "bedrock" %}<input id="p-{{ p.name }}-kind" value="AWS Bedrock" readonly><input type="hidden" name="kind" value="bedrock">{% else if p.auth == "api_key" || p.auth == "github_copilot" || p.auth == "kimi_code" %}<select id="p-{{ p.name }}-kind" name="kind"><option value="openai"{% if p.kind == "openai" %} selected{% endif %}>OpenAI</option><option value="anthropic"{% if p.kind == "anthropic" %} selected{% endif %}>Anthropic</option>{% if p.auth == "api_key" %}<option value="gemini"{% if p.kind == "gemini" %} selected{% endif %}>Gemini</option><option value="cohere"{% if p.kind == "cohere" %} selected{% endif %}>Cohere</option>{% endif %}</select>{% else %}<input id="p-{{ p.name }}-kind" value="{% if p.kind == "openai" %}OpenAI{% else if p.kind == "gemini" %}Gemini{% else %}Anthropic{% endif %}" readonly aria-describedby="p-{{ p.name }}-fixed"><input type="hidden" name="kind" value="{{ p.kind }}">{% endif %}</div>
       <div class="field grow"><label for="p-{{ p.name }}-url">Base URL</label><input id="p-{{ p.name }}-url" name="base_url" value="{{ p.base_url }}" required{% if p.auth != "api_key" && p.auth != "entra" %} readonly aria-describedby="p-{{ p.name }}-fixed"{% endif %} autocomplete="off" spellcheck="false"></div>
     </div>
         {% if p.auth != "api_key" %}<p class="hint" id="p-{{ p.name }}-fixed">{% if p.auth == "github_copilot" || p.auth == "kimi_code" %}Select the API format for the models you use.{% else %}A {{ p.auth_label }} Provider uses a fixed API format.{% endif %}{% if p.auth == "entra" %} Set its Azure resource URL, for example https://RESOURCE.openai.azure.com/openai (without /v1).{% else %} Its base URL is fixed.{% endif %}</p>{% endif %}
     {% if p.kind == "bedrock" %}
     <div class="row">
-      <div class="field"><label for="p-{{ p.name }}-region">AWS region</label><input id="p-{{ p.name }}-region" name="aws_region" value="{{ p.aws_region }}" required pattern="[a-z]{2}(-[a-z]+){1,3}-[0-9]"></div>
+      <div class="field"><label for="p-{{ p.name }}-region">AWS region</label><input id="p-{{ p.name }}-region" name="aws_region" value="{{ p.aws_region }}" required pattern="[a-z]{2}(\-[a-z]+){1,3}\-[0-9]"></div>
       <div class="field grow"><label for="p-{{ p.name }}-access">AWS access key ID</label><input id="p-{{ p.name }}-access" type="password" name="aws_access_key" autocomplete="off"></div>
       <div class="field grow"><label for="p-{{ p.name }}-secret">AWS secret access key</label><input id="p-{{ p.name }}-secret" type="password" name="aws_secret_key" autocomplete="new-password"></div>
       <div class="field grow"><label for="p-{{ p.name }}-token">AWS session token (optional)</label><input id="p-{{ p.name }}-token" type="password" name="aws_session_token" autocomplete="off"></div>
@@ -94,7 +113,7 @@
     {% endif %}
     {% if p.auth == "google_vertex" %}
     <div class="row">
-      <div class="field"><label for="p-{{ p.name }}-project">Project ID</label><input id="p-{{ p.name }}-project" name="project_id" value="{{ p.project_id }}" required pattern="[a-z][a-z0-9-]{4,28}[a-z0-9]" autocomplete="off"></div>
+      <div class="field"><label for="p-{{ p.name }}-project">Project ID</label><input id="p-{{ p.name }}-project" name="project_id" value="{{ p.project_id }}" required pattern="[a-z][a-z0-9\-]{4,28}[a-z0-9]" autocomplete="off"></div>
       <div class="field"><label for="p-{{ p.name }}-region">Region</label><input id="p-{{ p.name }}-region" name="region" value="{{ p.region }}" required autocomplete="off"><p class="hint">Use a region such as us-central1, or global. The host is built from this value.</p></div>
     </div>
     {% endif %}
@@ -110,16 +129,16 @@
     <div><button aria-label="Save Provider {{ p.name }}">Save</button></div>
   </form>
 
-  <details><summary>Egress proxy: {{ p.proxy_label }}</summary>
-    <form method="post" action="/admin/providers/{{ p.name }}/egress" class="stack" aria-label="Egress proxy of {{ p.name }}">
+  {% if !base.viewer %}<details><summary>Egress proxy: {{ p.proxy_label }}</summary>
+    {% if base.owner %}<form method="post" action="/admin/providers/{{ p.name }}/egress" class="stack" aria-label="Egress proxy of {{ p.name }}">
       <div class="fields">
       <div class="field"><label for="p-{{ p.name }}-proxy-mode">Connection</label><select id="p-{{ p.name }}-proxy-mode" name="mode"><option value="global"{% if p.proxy_mode == "global" %} selected{% endif %}>Use global</option><option value="none"{% if p.proxy_mode == "none" %} selected{% endif %}>None (direct connection)</option><option value="custom"{% if p.proxy_mode == "custom" %} selected{% endif %}>Custom proxy</option></select></div>
       <div class="field wide"><label for="p-{{ p.name }}-proxy-url">New proxy URL</label><input id="p-{{ p.name }}-proxy-url" type="password" name="proxy_url" autocomplete="new-password" spellcheck="false" placeholder="socks5h://user:password@host:port" aria-describedby="p-{{ p.name }}-proxy-help"></div>
       </div>
       <p class="hint" id="p-{{ p.name }}-proxy-help">Blank keeps the saved custom URL. Include a host and port, without a path, query or fragment. The Master Key encrypts the full URL. This proxy applies to inference, sign-in, token refresh and usage checks. Only trusted Operators must change proxy URLs.</p>
       <div class="form-error" role="alert" tabindex="-1"></div><button>Save Provider proxy</button>
-    </form>
-  </details>
+    </form>{% else %}<p class="hint">Only an Owner can change the egress proxy.</p>{% endif %}
+  </details>{% endif %}
 
   <details class="health" id="health-{{ p.name }}"{% if p.health_open() %} open{% endif %}>
     <summary><span class="health-title">Subscription quota and account health</span> <span class="tag {{ p.health_class() }}">{{ p.health_text() }}</span></summary>
@@ -131,22 +150,22 @@
   {% if p.kind == "bedrock" %}
   <p class="hint">SigV4 signs Converse requests. Add Models by model ID or inference profile ARN. Model discovery and the connection test are not available for this API format.</p>
   {% else if p.auth == "api_key" %}
-  {% if p.openrouter %}
+  {% if p.openrouter && !base.viewer %}
   <form method="post" action="/admin/providers/{{ p.name }}/oauth/start" hx-post="/admin/providers/{{ p.name }}/oauth/start" hx-target="next .signin" hx-swap="innerHTML"><button data-busy="Starting...">Sign in with OpenRouter</button><div class="form-error" role="alert" tabindex="-1"></div></form>
   <div class="signin"></div>
   <p class="hint">This creates a normal Provider Key. Cost follows the Rate Card.</p>
   {% endif %}
   <h3>Provider Keys</h3>
   <form method="post" action="/admin/providers/{{ p.name }}/key-strategy" class="row"><div class="field"><label for="p-{{ p.name }}-key-strategy">Key Pool strategy</label><select id="p-{{ p.name }}-key-strategy" name="strategy"><option value="round_robin"{% if p.key_strategy == "round_robin" %} selected{% endif %}>Round robin</option><option value="quota"{% if p.key_strategy == "quota" %} selected{% endif %}>Quota</option></select><p class="hint">Quota uses the most remaining quota first. Unknown quota ranks at 50% remaining.</p></div><button>Save strategy</button><div class="form-error" role="alert" tabindex="-1"></div></form>
-  {% if p.keys.is_empty() %}
-  <p><span class="tag warn">No Provider Key. Requests to this Provider fail.</span></p>
+  {% if p.key_count == 0 %}
+  {% if p.local %}<p class="hint">No Provider Key. The Proxy sends requests without a key. If your server needs a key, add one.</p>{% else %}<p><span class="tag warn">No Provider Key. Requests to this Provider fail.</span></p>{% endif %}
   {% else %}
-   <p class="muted">{% if p.keys.len() == 1 %}1 Provider Key.{% else %}{{ p.keys.len() }} Provider Keys.{% endif %} The Proxy uses the Key Pool strategy. Saved keys show only their last 4 characters.</p>
+   <p class="muted">{% if p.key_count == 1 %}1 Provider Key.{% else %}{{ p.key_count }} Provider Keys.{% endif %} The Proxy uses the Key Pool strategy. Saved keys show only their last 4 characters.</p>
   <ul class="key-list">
     {% for key in p.keys %}
     <li>
       <span><code>{{ key.label }}</code>{% if let Some(id) = key.quota_id %} <code data-quota-key-id="{{ id }}">{{ id }}</code>{% endif %}{% if let Some(set) = key.env_set %}{% if set %} <span class="tag good">set</span>{% else %} <span class="tag warn">not set</span>{% endif %}{% endif %}</span>
-      <form class="inline" method="post" action="/admin/providers/{{ p.name }}/keys/{{ key.index }}/delete" data-confirm="Delete Provider Key {{ key.label }} from {{ p.name }}? Requests stop using it at once."><button class="danger" aria-label="Delete Provider Key {{ key.label }} from {{ p.name }}">Delete key</button></form>
+      {% if base.owner || !key.reference %}<form class="inline" method="post" action="/admin/providers/{{ p.name }}/keys/{{ key.index }}/delete" data-confirm="Delete Provider Key {{ key.label }} from {{ p.name }}? Requests stop using it at once."><input type="hidden" name="fingerprint" value="{{ key.fingerprint }}"><button class="danger" aria-label="Delete key {{ key.label }} from {{ p.name }}">Delete key</button></form>{% endif %}
     </li>
     {% endfor %}
   </ul>
@@ -154,13 +173,13 @@
   {% endif %}
   {% let pager = p.key_pager %}{% include "pager.html" %}
   <form method="post" action="/admin/providers/{{ p.name }}/keys" class="row" aria-label="Add a Provider Key to {{ p.name }}">
-    <div class="field wide-key"><label for="p-{{ p.name }}-newkey">New Provider Key or env:NAME</label><input id="p-{{ p.name }}-newkey" type="password" name="api_key" autocomplete="off" spellcheck="false" aria-describedby="p-{{ p.name }}-newkey-help"><p class="hint" id="p-{{ p.name }}-newkey-help">Paste the key, or write env:NAME to read it from an environment variable. Or choose a secret below.</p></div>
-    {% if base.owner %}{% include "secret_picker.html" %}{% endif %}
-    <button aria-label="Add the Provider Key to {{ p.name }}">Add key</button>
+    <div class="field wide-key"><label for="p-{{ p.name }}-newkey">New Provider Key{% if base.owner %} or env:NAME{% endif %}</label><input id="p-{{ p.name }}-newkey" type="password" name="api_key" autocomplete="off" spellcheck="false" aria-describedby="p-{{ p.name }}-newkey-help"><p class="hint" id="p-{{ p.name }}-newkey-help">{% if base.owner %}Paste the key, or write env:NAME to read it from an environment variable. Or choose a secret below.{% else %}Paste the key.{% endif %}</p></div>
+    <button aria-label="Add key to {{ p.name }}">Add key</button>
+    {% if base.owner %}<div class="full">{% include "secret_picker.html" %}</div>{% endif %}
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>
   {% if p.kind != "cohere" %}<form method="post" action="/admin/providers/{{ p.name }}/test" hx-post="/admin/providers/{{ p.name }}/test" hx-target="find .test-result" hx-swap="innerHTML" class="row test-form" hx-on::before-request="this.querySelector('.test-result').textContent=''">
-    <button class="ghost" data-busy="Testing..." aria-label="Test Provider {{ p.name }}">Test connection</button>
+    <button class="ghost" data-busy="Testing..." aria-label="Test connection of {{ p.name }}">Test connection</button>
     <div class="test-result" role="status"></div>
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>{% else %}<p class="hint">Cohere v2 uses bearer keys. Add Models by ID. Model discovery and the connection test are not available for this API format.</p>{% endif %}
@@ -169,11 +188,11 @@
   {% if p.auth == "hugging_face" || p.auth == "entra" || p.auth == "google_vertex" %}
   <p class="hint">Cost follows the Rate Card. Give each Virtual Key explicit Provider Access.</p>
   {% if p.auth == "google_vertex" %}<p class="hint">Gemini and Anthropic models use Vertex AI. Set the project and region above. Use your own OAuth client, or save a service-account JSON key below.</p>{% endif %}
-  <details><summary>OAuth client settings</summary>
+  {% if !base.viewer %}<details><summary>OAuth client settings</summary>
     {% if p.auth == "hugging_face" %}<p class="hint">Enter the client ID of your Hugging Face OAuth app. See the <a href="https://huggingface.co/docs/hub/oauth#creating-an-oauth-app" target="_blank" rel="noopener noreferrer">instructions for registering an app</a>. Use scope inference-api. For automatic registration, enter https://YOUR-PUBLIC-PROXY/.well-known/oauth-cimd as the client ID, leave the secret empty, then use the paste flow.</p>{% endif %}
     {% if p.auth == "entra" %}<p class="hint">Register a public client in your tenant and enable device code sign-in. The default scope is https://cognitiveservices.azure.com/.default offline_access.</p>{% endif %}
     {% if p.auth == "google_vertex" %}<p class="hint">Use your own Google Desktop OAuth client ID and secret. The scope is https://www.googleapis.com/auth/cloud-platform. The redirect address is http://localhost/auth/callback.</p>{% endif %}
-    <form method="post" action="/admin/providers/{{ p.name }}/oauth/configure" class="stack" aria-label="OAuth client settings for {{ p.name }}">
+    <form method="post" action="/admin/providers/{{ p.name }}/oauth/configure" class="stack" aria-label="OAuth client settings for {{ p.name }}"{% if let Some(s) = p.status %}{% if s.connected %} data-confirm="Replace the login of {{ p.name }}? Saving client settings disconnects it. Requests fail until you sign in again."{% endif %}{% endif %}>
       <div class="row">
         <div class="field grow"><label for="client-{{ p.name }}">Client ID</label><input id="client-{{ p.name }}" name="client_id" type="password" required autocomplete="off" spellcheck="false"></div>
         <div class="field grow"><label for="secret-{{ p.name }}">Client secret{% if p.auth != "google_vertex" %} (optional){% endif %}</label><input id="secret-{{ p.name }}" name="client_secret" type="password" autocomplete="new-password" spellcheck="false"><p class="hint">Saved values are encrypted and are not shown again. An empty secret keeps the saved secret.</p></div>
@@ -183,10 +202,10 @@
       <p class="hint">Saving client settings disconnects this login. Sign in again after saving.</p>
       <div class="form-error" role="alert" tabindex="-1"></div><div><button>Save OAuth client</button></div>
     </form>
-  </details>
-  {% if p.auth == "google_vertex" %}
+  </details>{% endif %}
+  {% if p.auth == "google_vertex" && !base.viewer %}
   <details><summary>Service-account JSON key</summary>
-    <form method="post" action="/admin/providers/{{ p.name }}/oauth/service-account" class="stack" aria-label="Service-account key for {{ p.name }}">
+    <form method="post" action="/admin/providers/{{ p.name }}/oauth/service-account" class="stack" aria-label="Service-account key for {{ p.name }}"{% if let Some(s) = p.status %}{% if s.connected %} data-confirm="Replace the login of {{ p.name }} with this service-account key? If Google does not accept the key, the saved login stays."{% endif %}{% endif %}>
       <div class="field"><label for="sa-{{ p.name }}">Service-account JSON key</label><textarea id="sa-{{ p.name }}" name="service_account" required rows="5" autocomplete="off" spellcheck="false"></textarea><p class="hint">This replaces the user sign-in. The key is encrypted and is not shown again. The Proxy signs RS256 assertions and caches access tokens.</p></div>
       <div><button>Save service-account key</button></div><div class="form-error" role="alert" tabindex="-1"></div>
     </form>
@@ -196,14 +215,15 @@
   {% if p.auth == "codex" %}<p class="hint warn-note">Legacy Codex OAuth uses a private ChatGPT route. It can change without notice and can break the service terms. ChatGPT token sharing is recommended.</p>{% endif %}
   {% if p.auth == "gemini_cli" %}<p class="hint warn-note">Gemini CLI uses unofficial Code Assist routes. They can change without notice. Use can break the service terms. Cost is 0. Each Virtual Key needs explicit Provider Access. Use Sign in and paste the code.</p>{% endif %}
   {% if p.auth == "github_copilot" || p.auth == "qwen_code" || p.auth == "kimi_code" %}<p class="hint warn-note">This unofficial sign-in uses private routes. They can change without notice. Use can break the service terms. Cost is 0. Price follows the Rate Card. Each Virtual Key needs explicit Provider Access.</p>{% endif %}
-  {% if p.auth == "github_copilot" %}<details><summary>GitHub Enterprise (optional)</summary><form method="post" action="/admin/providers/{{ p.name }}/oauth/configure" class="stack"><div class="field"><label for="enterprise-{{ p.name }}">GitHub Enterprise domain</label><input id="enterprise-{{ p.name }}" name="tenant" placeholder="company.ghe.com" autocomplete="off"><p class="hint">Leave empty for github.com. Saving disconnects this login. The saved domain is encrypted.</p></div><div><button>Save GitHub domain</button></div><div class="form-error" role="alert" tabindex="-1"></div></form></details>{% endif %}
+  {% if p.auth == "github_copilot" && !base.viewer %}<details><summary>GitHub Enterprise (optional)</summary><form method="post" action="/admin/providers/{{ p.name }}/oauth/configure" class="stack"{% if let Some(s) = p.status %}{% if s.connected %} data-confirm="Replace the login of {{ p.name }}? Saving the domain disconnects it. Requests fail until you sign in again."{% endif %}{% endif %}><div class="field"><label for="enterprise-{{ p.name }}">GitHub Enterprise domain</label><input id="enterprise-{{ p.name }}" name="tenant" placeholder="company.ghe.com" autocomplete="off"><p class="hint">Leave empty for github.com. Saving disconnects this login. The saved domain is encrypted.</p></div><div><button>Save GitHub domain</button></div><div class="form-error" role="alert" tabindex="-1"></div></form></details>{% endif %}
   {% if let Some(s) = p.status %}
   {% call status_list(s) %}
   <div class="row">
-    <form method="post" action="/admin/providers/{{ p.name }}/oauth/start" hx-post="/admin/providers/{{ p.name }}/oauth/start" hx-target="next .signin" hx-swap="innerHTML"><button{% if s.connected %} class="ghost"{% endif %} data-busy="Starting..." aria-label="{% if s.connected %}Reconnect{% else %}Sign in to{% endif %} {{ p.name }}">{% if p.auth == "codex" || p.auth == "hugging_face" || p.auth == "entra" || p.auth == "github_copilot" || p.auth == "qwen_code" || p.auth == "kimi_code" %}Sign in with a device code{% else if s.connected %}Reconnect{% else %}Sign in{% endif %}</button><div class="form-error" role="alert" tabindex="-1"></div></form>
-    {% if s.connected && s.refreshable %}<form method="post" action="/admin/providers/{{ p.name }}/oauth/refresh"><button class="ghost" data-busy="Refreshing..." aria-label="Refresh sign-in for {{ p.name }}">Refresh now</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
+    {% if !s.service_account %}<form method="post" action="/admin/providers/{{ p.name }}/oauth/start" hx-post="/admin/providers/{{ p.name }}/oauth/start" hx-target="next .signin" hx-swap="innerHTML"><button{% if s.connected %} class="ghost"{% endif %} data-busy="Starting..." aria-label="{% if s.device %}Sign in with a device code to{% else if s.connected %}Reconnect{% else %}Sign in to{% endif %} {{ p.name }}">{% if s.device %}Sign in with a device code{% else if s.connected %}Reconnect{% else %}Sign in{% endif %}</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
+    {% if s.connected && s.refreshable %}<form method="post" action="/admin/providers/{{ p.name }}/oauth/refresh"><button class="ghost" data-busy="Refreshing..." aria-label="Refresh now for {{ p.name }}">Refresh now</button><div class="form-error" role="alert" tabindex="-1"></div></form>{% endif %}
     {% if s.connected %}<form method="post" action="/admin/providers/{{ p.name }}/oauth/disconnect" data-confirm="Disconnect {{ p.name }}? Requests to this Provider fail until you sign in again."><button class="danger" aria-label="Disconnect {{ p.name }}">Disconnect</button></form>{% endif %}
   </div>
+  {% if s.service_account %}<p class="hint">This Provider uses a service-account key. To replace it, save a new key above.</p>{% endif %}
   <div class="signin"></div>
   {% endif %}
 
@@ -274,6 +294,8 @@
   const setupForm = root => {
     const form = root.querySelector('#add-provider');
     if (!form) { return; }
+    // A swapped-in form starts with its script-only parts hidden.
+    form.querySelectorAll('[data-js]').forEach(el => { el.hidden = false; });
     const name = form.querySelector('#np-name');
     if (name) { name.addEventListener('input', () => { kept = name.value.trim(); }); }
     // A verified base URL is read-only until Edit.

@@ -9,6 +9,17 @@ use crate::usage::Usage;
 
 pub const MICROS_PER_USD: i64 = 1_000_000;
 
+/// The largest rate that the dashboard saves: $1,000,000 per million tokens.
+pub const MAX_RATE_MICROS: i64 = 1_000_000 * MICROS_PER_USD;
+
+/// The largest Markup that the dashboard saves, in basis points (1,000,000%).
+pub const MAX_MARKUP_BP: i64 = 100_000_000;
+
+/// Money never wraps: a value beyond `i64` stays at its limit.
+fn saturate(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 /// Rates per million tokens or Service units, in micro-dollars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rates {
@@ -34,7 +45,8 @@ pub struct Rates {
 impl Rates {
     /// Apply a markup in basis points (10_000 = +100%).
     pub fn marked_up(&self, markup_bp: i64) -> Rates {
-        let f = |r: i64| div_round(r as i128 * (10_000 + markup_bp) as i128, 10_000) as i64;
+        let factor = 10_000 + markup_bp as i128;
+        let f = |r: i64| saturate(div_round((r as i128).saturating_mul(factor), 10_000));
         Rates {
             input: f(self.input),
             output: f(self.output),
@@ -53,15 +65,24 @@ impl Rates {
     }
 
     fn scaled_amount(&self, u: &Usage, multiplier_bp: u16) -> i64 {
-        let sum: i128 = u.input as i128 * self.input as i128
-            + u.output as i128 * self.output as i128
-            + u.cache_read as i128 * self.cache_read as i128
-            + u.cache_write_5m as i128 * self.cache_write_5m as i128
-            + u.cache_write_1h as i128 * self.cache_write_1h as i128
-            + u.image_input as i128 * self.image_input as i128
-            + u.image_output as i128 * self.image_output as i128
-            + u.service_units as i128 * self.service_units as i128;
-        div_round(sum * multiplier_bp as i128, 10_000_000_000) as i64
+        let sum = [
+            (u.input, self.input),
+            (u.output, self.output),
+            (u.cache_read, self.cache_read),
+            (u.cache_write_5m, self.cache_write_5m),
+            (u.cache_write_1h, self.cache_write_1h),
+            (u.image_input, self.image_input),
+            (u.image_output, self.image_output),
+            (u.service_units, self.service_units),
+        ]
+        .into_iter()
+        .fold(0i128, |sum, (units, rate)| {
+            sum.saturating_add(units as i128 * rate as i128)
+        });
+        saturate(div_round(
+            sum.saturating_mul(multiplier_bp as i128),
+            10_000_000_000,
+        ))
     }
 }
 
@@ -140,11 +161,13 @@ impl PriceSpec {
     }
 }
 
+/// `n / d` with `d > 0`, rounded half away from zero. No step can overflow.
 fn div_round(n: i128, d: i128) -> i128 {
-    if n >= 0 {
-        (n + d / 2) / d
+    let (q, r) = (n / d, n % d);
+    if r.abs() >= d - r.abs() {
+        q + n.signum()
     } else {
-        (n - d / 2) / d
+        q
     }
 }
 
@@ -166,9 +189,13 @@ pub fn fmt_rate(micros: i64) -> String {
 
 /// Parse a dollar amount such as `3`, `3.5` or `0.000125` into micro-dollars.
 pub fn parse_usd(s: &str) -> Option<i64> {
-    let s = s.trim().trim_start_matches('$');
-    if s.is_empty() {
+    if s.trim().is_empty() {
         return Some(0);
+    }
+    let s = s.trim().trim_start_matches('$');
+    // "$", "-" and "." are typing errors, not zero.
+    if !s.contains(|c: char| c.is_ascii_digit()) {
+        return None;
     }
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -220,6 +247,28 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn a_saturated_amount_rounds_without_overflow() {
+        let rates = Rates {
+            input: i64::MAX,
+            output: MAX_RATE_MICROS,
+            ..Default::default()
+        }
+        .marked_up(39_990_000);
+        let mut u = Usage {
+            output: 8_507_059_173_023_461_587,
+            ..Default::default()
+        };
+        assert_eq!(rates.amount(&u), i64::MAX);
+        let rates = Rates {
+            input: i64::MAX,
+            output: i64::MAX,
+            ..Default::default()
+        };
+        (u.input, u.output) = (i64::MAX, i64::MAX);
+        assert_eq!(rates.amount(&u), i64::MAX);
     }
 
     #[test]
@@ -281,6 +330,9 @@ mod tests {
         let p = PriceSpec::MarkupBp(2_000).resolve(&sonnet());
         assert_eq!(p.base.input, 3_600_000);
         assert_eq!(p.tiers[0].rates.output, 27_000_000);
+        // A stored value from before the dashboard limits never wraps.
+        let huge = PriceSpec::MarkupBp(i64::MAX).resolve(&sonnet());
+        assert_eq!(huge.base.input, i64::MAX);
     }
 
     #[test]
@@ -289,6 +341,10 @@ mod tests {
         assert_eq!(parse_usd("0.000125"), Some(125));
         assert_eq!(parse_usd("$1.5"), Some(1_500_000));
         assert_eq!(parse_usd("1.0000001"), None);
+        assert_eq!(parse_usd(" "), Some(0));
+        for typo in ["-", ".", "$", "-."] {
+            assert_eq!(parse_usd(typo), None, "{typo}");
+        }
         assert_eq!(fmt_usd(1_234_567), "$1.234567");
         assert_eq!(fmt_usd(-5), "-$0.000005");
         assert_eq!(fmt_rate(3_000_000), "3.00");

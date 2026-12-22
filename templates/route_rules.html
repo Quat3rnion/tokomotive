@@ -5,11 +5,11 @@
 <label>{{ label }} <select name="rule[{{ row.key }}][{{ field }}]"><option value="">Any</option><option value="true"{% if row.value(field) == "true" %} selected{% endif %}>Yes</option><option value="false"{% if row.value(field) == "false" %} selected{% endif %}>No</option></select></label>
 {% endmacro %}
 {% macro targets(row, canary, action, target, set, routes, deployments) %}
-<div class="fields">
-<label>Action <select name="rule[{{ row.key }}][{{ action }}]"><option value="deployments"{% if row.value(action) == "deployments" %} selected{% endif %}>Use these Deployments only</option><option value="route"{% if row.value(action) == "route" %} selected{% endif %}>Use another Route</option>{% if !canary %}<option value="reject"{% if row.value(action) == "reject" %} selected{% endif %}>Reject (403)</option>{% endif %}</select></label>
-<label>Deployment set <select name="rule[{{ row.key }}][{{ set }}]" multiple size="3">{% for (id, label) in deployments %}<option value="{{ id }}"{% if row.selected(set, id) %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="hint">Select one or more. Only used for the Deployment action.</span></label>
-<label>Target Route <select name="rule[{{ row.key }}][{{ target }}]"><option value="">Choose a Route</option>{% for name in routes %}<option value="{{ name }}"{% if row.value(target) == name.as_str() %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
-{% if !canary %}<label>Rejection message <input name="rule[{{ row.key }}][message]" value="{{ row.value("message") }}" maxlength="500"></label>{% endif %}
+<div class="fields" data-action-fields>
+<label>Action <select data-action name="rule[{{ row.key }}][{{ action }}]"><option value="deployments"{% if row.value(action) == "deployments" %} selected{% endif %}>Use these Deployments only</option><option value="route"{% if row.value(action) == "route" %} selected{% endif %}>Use another Route</option>{% if !canary %}<option value="reject"{% if row.value(action) == "reject" %} selected{% endif %}>Reject (403)</option>{% endif %}</select></label>
+<label data-for="deployments">Deployment set <select name="rule[{{ row.key }}][{{ set }}]" multiple size="3">{% for (id, label) in deployments %}<option value="{{ id }}"{% if row.selected(set, id) %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="hint">Select one or more. Only used for the Deployment action.</span></label>
+<label data-for="route">Target Route <select name="rule[{{ row.key }}][{{ target }}]"><option value="">Choose a Route</option>{% for name in routes %}<option value="{{ name }}"{% if row.value(target) == name.as_str() %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+{% if !canary %}<label data-for="reject">Rejection message <input name="rule[{{ row.key }}][message]" value="{{ row.value("message") }}" maxlength="500"></label>{% endif %}
 </div>
 {% endmacro %}
 <details class="subform" id="rules-{{ route }}"{% if !error.is_empty() %} open{% endif %}>
@@ -18,14 +18,15 @@
 {% for row in rows %}{% if !row.value("name").is_empty() %}<details><summary>{{ loop.index }}. <strong>{{ row.value("name") }}</strong> - {% if row.value("enabled") == "on" %}Enabled{% else %}Disabled{% endif %}, {{ row.value("action") }}{% if !row.value("canary_percent").is_empty() %}, Canary {{ row.value("canary_percent") }}%{% endif %}</summary><dl class="kv">{% for (label,value) in row.summary_fields() %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl></details>{% endif %}{% endfor %}
 <form method="post" action="/admin/routes/{{ route }}/rules" class="rules-form stack" aria-label="Request rules for Route {{ route }}">
 <p class="hint">Identity pickers show the first 200 records. A saved selection stays available. For a Deployment set, use Ctrl or Command to select more than one item.</p>
+<input type="hidden" name="rev" value="{{ rev }}">
 <div data-rule-rows>
 {% for row in rows %}
 <fieldset data-rule><legend>{% if row.value("name").is_empty() %}New rule{% else %}{{ row.value("name") }}{% endif %}</legend>
 <input type="hidden" name="rule[{{ row.key }}][id]" value="{{ row.value("id") }}">
 <div class="row">
-<label>Name <input name="rule[{{ row.key }}][name]" value="{{ row.value("name") }}" maxlength="80"></label>
+<label>Name <input class="wide" name="rule[{{ row.key }}][name]" value="{{ row.value("name") }}" maxlength="80"></label>
 <label class="check"><input type="checkbox" name="rule[{{ row.key }}][enabled]"{% if row.value("enabled") == "on" %} checked{% endif %}> Enabled</label>
-<label class="check"><input type="checkbox" name="rule[{{ row.key }}][remove]"> Remove this rule</label>
+<label class="check"><input type="checkbox" name="rule[{{ row.key }}][remove]"{% if row.value("remove") == "on" %} checked{% endif %}> Remove this rule</label>
 <button type="button" class="ghost" data-rule-move="-1" aria-label="Move rule up" hidden>Up</button><button type="button" class="ghost" data-rule-move="1" aria-label="Move rule down" hidden>Down</button>
 </div>
 <fieldset><legend>Match all these conditions</legend>

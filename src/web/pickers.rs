@@ -1,5 +1,6 @@
 //! Entity picker search (base.html item 12): `GET /admin/search/{kind}?q=`
-//! for Users, Teams, Providers, Routes and models.dev providers and models.
+//! for Users, Teams, Providers, Routes, active Virtual Keys and models.dev
+//! providers and models.
 //!
 //! - At most [`LIMIT`] rows. An empty query lists the first rows by name.
 //! - Names that start with the query come first, then other matches.
@@ -16,9 +17,13 @@ const LIMIT: i64 = 20;
 /// One choice of an entity picker.
 #[derive(serde::Serialize)]
 pub(super) struct Choice {
-    /// The value that the form submits (a name or a models.dev ID).
+    /// The value that the form submits (a name, a models.dev ID or a
+    /// Virtual Key id).
     pub name: String,
-    /// The database id, for Users and Teams.
+    /// The visible text, when it is not the submitted value.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The database id, for Users, Teams and Virtual Keys.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
     /// Context for the Operator, for example "Team ops, 2 keys".
@@ -62,10 +67,13 @@ fn format_label(kind: &str) -> &'static str {
 }
 
 fn strategy_label(s: &str) -> &'static str {
-    match s {
-        "round_robin" => "Round robin",
-        "weighted" => "Weighted",
-        _ => "Priority",
+    use crate::config::Strategy;
+    match serde_json::from_value(Value::String(s.to_owned())).unwrap_or_default() {
+        Strategy::Priority => "Priority",
+        Strategy::RoundRobin => "Round robin",
+        Strategy::Weighted => "Weighted",
+        Strategy::Quota => "Quota",
+        Strategy::Adaptive => "Adaptive",
     }
 }
 
@@ -142,6 +150,20 @@ async fn find(
             "SELECT COUNT(*) FROM models_dev_models m
              WHERE (?2='' OR m.provider=?2) AND (instr(lower(m.id),lower(?1))>0 OR instr(lower(m.name),lower(?1))>0)",
         ),
+        "keys" => {
+            // Rank 0: the label, the prefix or the User name starts with the query.
+            let starts = ["k.label", "k.prefix", "u.name"]
+                .map(|c| format!("instr(lower({c}),lower(?1))=1"))
+                .join(" OR ");
+            let matches = ["k.label", "k.prefix", "u.name"]
+                .map(|c| format!("instr(lower({c}),lower(?1))>0"))
+                .join(" OR ");
+            let from = format!(
+                "FROM virtual_keys k JOIN users u ON u.id=k.user_id
+                 WHERE k.revoked_at IS NULL AND ({matches})"
+            );
+            return keys(db, q, &from, &starts).await;
+        }
         _ => anyhow::bail!("unknown picker kind"),
     };
     // Only models.dev models use the provider ID: ?2 to count, ?3 for rows.
@@ -163,6 +185,7 @@ async fn find(
                 let team: Option<String> = r.get("team");
                 let team = team.map_or_else(|| "No Team".to_owned(), |t| format!("Team {t}"));
                 Choice {
+                    label: String::new(),
                     id: Some(r.get("id")),
                     name: r.get("name"),
                     detail: format!("{team}, {}", plural(r.get("keys"), "key", "keys")),
@@ -175,6 +198,7 @@ async fn find(
                 }
             }
             "teams" => Choice {
+                label: String::new(),
                 id: Some(r.get("id")),
                 name: r.get("name"),
                 detail: plural(r.get("members"), "User", "Users"),
@@ -189,6 +213,7 @@ async fn find(
                 let kind: String = r.get("kind");
                 let kind = kind.trim_matches('"');
                 Choice {
+                    label: String::new(),
                     id: None,
                     name: r.get("name"),
                     detail: format!("{}, {}", format_label(kind), settings::auth_label(auth)),
@@ -203,6 +228,7 @@ async fn find(
             "routes" => {
                 let strategy: String = r.get("strategy");
                 Choice {
+                    label: String::new(),
                     id: None,
                     name: r.get("name"),
                     detail: format!(
@@ -223,6 +249,7 @@ async fn find(
                 }
                 detail.push(plural(r.get("models"), "model", "models"));
                 Choice {
+                    label: String::new(),
                     id: None,
                     name: r.get("id"),
                     detail: detail.join(", "),
@@ -248,6 +275,7 @@ async fn find(
                     detail.push(format!("{} context", context_text(c)));
                 }
                 Choice {
+                    label: String::new(),
                     id: None,
                     name: id,
                     detail: detail.join(", "),
@@ -255,6 +283,40 @@ async fn find(
                     scope: dev,
                 }
             }
+        })
+        .collect();
+    Ok((hits, total))
+}
+
+/// Active Virtual Keys. The form submits the id; the text names the key.
+async fn keys(
+    db: &db::Db,
+    q: &str,
+    from: &str,
+    starts: &str,
+) -> anyhow::Result<(Vec<Choice>, i64)> {
+    let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) {from}"))
+        .bind(q)
+        .fetch_one(db)
+        .await?;
+    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT k.id,k.label,k.prefix,u.name {from}
+         ORDER BY CASE WHEN {starts} THEN 0 ELSE 1 END,
+         k.label COLLATE NOCASE,u.name COLLATE NOCASE,k.id LIMIT ?2"
+    ))
+    .bind(q)
+    .bind(LIMIT)
+    .fetch_all(db)
+    .await?;
+    let hits = rows
+        .into_iter()
+        .map(|(id, label, prefix, user)| Choice {
+            id: Some(id),
+            name: id.to_string(),
+            label: format!("{label} ({prefix}) - {user}"),
+            detail: String::new(),
+            tag: "",
+            scope: String::new(),
         })
         .collect();
     Ok((hits, total))
@@ -269,7 +331,13 @@ pub(super) async fn search(
 ) -> Response {
     if !matches!(
         kind.as_str(),
-        "users" | "teams" | "providers" | "routes" | "models-dev-providers" | "models-dev-models"
+        "users"
+            | "teams"
+            | "providers"
+            | "routes"
+            | "keys"
+            | "models-dev-providers"
+            | "models-dev-models"
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }

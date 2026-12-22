@@ -159,7 +159,8 @@ async fn form_fields_for_each_kind_create_the_right_rules() {
         .post("/admin/guardrails", &three_kinds("Kinds 2"), true)
         .await;
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["hx-redirect"], "/admin/guardrails");
+    let target = r.headers()["hx-redirect"].to_str().unwrap();
+    assert!(target.starts_with("/admin/guardrails#set-"), "{target}");
 }
 
 #[tokio::test]

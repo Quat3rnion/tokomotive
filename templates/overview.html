@@ -14,7 +14,7 @@
       <th scope="col" class="n">Attempts</th><th scope="col" class="n">Latency</th><th scope="col" class="n">TTFT</th><th scope="col" class="n">Output tokens/s</th></tr></thead>
   <tbody>
   {% for r in g.rows %}
-  <tr><th scope="row">{{ r.key }}</th><td class="n">{{ r.requests }}</td><td class="n" title="{{ r.errors }} errors">{{ r.error_rate }}</td><td class="n">{{ r.input }}</td>
+  <tr><th scope="row">{% if let Some(href) = r.href %}<a href="{{ href }}">{{ r.key }}</a>{% else %}{{ r.key }}{% endif %}</th><td class="n">{{ r.requests }}</td><td class="n" title="{{ r.errors }} errors">{{ r.error_rate }}</td><td class="n">{{ r.input }}</td>
       <td class="n">{{ r.output }}</td><td class="n">{{ r.cache_read }}</td><td class="n" title="{{ r.cache_write_title }}">{{ r.cache_write }}</td>
       {% if g.images %}<td class="n">{{ r.image_input }}</td><td class="n">{{ r.image_output }}</td>{% endif %}
       {% if !base.simple %}<td class="n" title="{{ r.price.exact }}">{{ r.price }}</td><td class="n" title="{{ r.cost.exact }}">{{ r.cost }}</td><td class="n" title="{{ r.profit.exact }}">{{ r.profit }}</td><td class="n">{{ r.margin }}</td>{% endif %}
@@ -28,6 +28,7 @@
 {% endmacro %}
 
 {% block content %}
+<div id="price-alerts">
 {% if !base.simple %}{% for alert in model_price_alerts %}
 <section class="panel" aria-label="Model price change">
   <h2>Price changed a lot. Check it.</h2>
@@ -38,6 +39,7 @@
   </details>
 </section>
 {% endfor %}{% endif %}
+</div>
 <div class="toolbar">
   <h1>Overview</h1>
   <nav class="tabs" aria-label="Time range">
@@ -46,12 +48,13 @@
     <a href="/admin?range=30d" {% if range == "30d" %}aria-current="page"{% endif %}>30 days</a>
   </nav>
   <div class="end">
-    <button type="button" class="ghost" hx-get="/admin?range={{ range }}" hx-target="#live" hx-select="#live" hx-swap="outerHTML" data-busy="Refreshing..." data-announce="Overview updated.">Refresh</button>
+    <button type="button" class="ghost" hx-get="/admin?range={{ range }}" hx-target="#live" hx-select="#live" hx-select-oob="#price-alerts,#setup-steps" hx-swap="outerHTML" data-busy="Refreshing..." data-announce="Overview updated.">Refresh</button>
     <label class="check"><input type="checkbox" id="auto-refresh"> Refresh every 30 seconds</label>
   </div>
 </div>
 
-{% if !steps.is_empty() %}
+<div id="setup-steps">
+{% if !base.viewer && !steps.is_empty() %}
 <section class="panel checklist" aria-labelledby="start-h">
   <h2 id="start-h">Get started</h2>
   <p class="muted">Do these steps in order. Each step is done when the dashboard finds it in the database.</p>
@@ -68,6 +71,7 @@
   </ol>
 </section>
 {% endif %}
+</div>
 
 <section class="panel" aria-labelledby="proxy-h">
   <h2 id="proxy-h">Proxy base URL</h2>
@@ -75,7 +79,7 @@
   <p class="hint">Set it as the base URL of an OpenAI or Anthropic client, and use a Virtual Key as the API key. Endpoints: <code>/chat/completions</code>, <code>/messages</code>, <code>/embeddings</code>, <code>/models</code>.</p>
 </section>
 
-<div id="live" hx-get="/admin?range={{ range }}" hx-trigger="every 30s [tokoAutoRefresh(this)]" hx-select="#live" hx-swap="outerHTML">
+<div id="live" hx-get="/admin?range={{ range }}" hx-trigger="every 30s [tokoAutoRefresh(this)]" hx-select="#live" hx-select-oob="#price-alerts,#setup-steps" hx-swap="outerHTML">
 {% if !quota.is_empty() %}<section class="panel" aria-label="Subscription quota">
   <h2>Subscription quota</h2>
   <p class="hint">Accounts with quota data or a problem, at most 10. <a href="/admin/providers">Show Providers</a> for all accounts and to update plan usage.</p>
@@ -84,8 +88,9 @@
 <p class="muted">Usage in {{ range_words }}. Times are UTC.</p>
 {% if !base.simple && (unpriced > 0 || estimated > 0) %}
 <div class="panel">
-  {% if unpriced > 0 %}<p><a href="/admin/ledger?filter=unpriced">{{ unpriced }} unpriced {% if unpriced == 1 %}request{% else %}requests{% endif %}</a> in this range used a Model with no card. Add a Cost Card for the Model, then price them on the Ledger.</p>{% endif %}
-  {% if estimated > 0 %}<p><a href="/admin/ledger?filter=estimated">{{ estimated }} estimated {% if estimated == 1 %}request{% else %}requests{% endif %}</a> in this range had incomplete usage from the Provider.</p>{% endif %}
+  {% if unpriced > 0 %}<p><a href="/admin/ledger?filter=unpriced&from={{ since_day }}">{{ unpriced }} unpriced {% if unpriced == 1 %}request{% else %}requests{% endif %}</a> in this range used a Model with no card. Add a Cost Card for the Model, then price them on the Ledger.</p>{% endif %}
+  {% if estimated > 0 %}<p><a href="/admin/ledger?filter=estimated&from={{ since_day }}">{{ estimated }} estimated {% if estimated == 1 %}request{% else %}requests{% endif %}</a> in this range had incomplete usage from the Provider.</p>{% endif %}
+  <p class="hint">The Ledger filters by whole days, so these links show Entries from {{ since_day }} (UTC).</p>
 </div>
 {% endif %}
 
@@ -120,9 +125,13 @@
   // the data region or the tab is hidden, so keyboard users keep their place.
   const box = document.getElementById('auto-refresh');
   const key = 'toko-auto-refresh';
-  box.checked = localStorage.getItem(key) === 'on';
-  box.addEventListener('change', () => localStorage.setItem(key, box.checked ? 'on' : 'off'));
-  window.tokoAutoRefresh = el => box.checked && document.visibilityState === 'visible' && !el.contains(document.activeElement);
+  try { box.checked = localStorage.getItem(key) === 'on'; } catch (err) { /* storage can be blocked */ }
+  box.addEventListener('change', () => {
+    try { localStorage.setItem(key, box.checked ? 'on' : 'off'); } catch (err) { /* storage can be blocked */ }
+  });
+  // The refresh also replaces the alerts and the checklist.
+  window.tokoAutoRefresh = el => box.checked && document.visibilityState === 'visible'
+    && ![el, document.getElementById('price-alerts'), document.getElementById('setup-steps')].some(x => x.contains(document.activeElement));
 })();
 </script>
 {% endblock %}

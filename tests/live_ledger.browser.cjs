@@ -85,8 +85,61 @@ async function main() {
     await page.click('#ledger-live');
     await page.reload();
     assert.equal(await page.locator('#ledger-live').getAttribute('aria-pressed'), 'false');
+    const status = text => page.waitForFunction(t => document.getElementById('ledger-live-status').textContent.startsWith(t), text);
+    const top = () => page.locator('#ledger-rows > tr[id^="e"]').first();
+    // A full page: the older-page link starts after the last row that stays.
+    await page.goto(`${base}/admin/ledger?limit=200`);
+    await page.click('#ledger-live');
+    await status('Live,');
+    await send();
+    await page.waitForFunction(() => document.querySelector('#ledger-rows > tr[id^="e"]').id === 'e205');
+    assert.equal(await count(), 200);
+    assert.equal(await page.locator('nav.pager a[rel="next"]').getAttribute('href'), '/admin/ledger?limit=200&before=6');
+    assert.equal(await page.locator('nav.pager span').textContent(), 'Showing 200');
+    // A page without a pager gets one at the first eviction.
+    await page.evaluate(() => document.querySelector('nav.pager').remove());
+    await send();
+    await page.waitForFunction(() => document.querySelector('nav.pager a[rel="next"]')?.getAttribute('href') === '/admin/ledger?limit=200&before=7');
+    // A restore from the back-forward cache connects again.
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await send();
+    await page.waitForFunction(() => document.querySelector('#ledger-rows > tr[id^="e"]').id === 'e207');
+    // Late flags replace the row and keep its Details open.
+    assert.equal((await context.request.post(`${base}/admin/keys/1/capture`, { form: { enabled: 'on' }, maxRedirects: 0 })).status(), 303);
+    await send();
+    await page.waitForFunction(() => document.querySelector('#ledger-rows > tr[id^="e"] td.flags').textContent.includes('captured'));
+    await top().locator('button[data-toggle]').click();
+    assert.equal(await page.locator('#d208').isVisible(), true);
+    await top().locator('button[data-toggle]').click();
+    assert.equal(await page.locator('#d208').isVisible(), false);
+    // A switch to Simple Mode renders the page again, with its columns.
+    assert.equal((await context.request.post(`${base}/admin/settings/mode`, { form: { mode: 'simple' }, maxRedirects: 0 })).status(), 303);
+    await send();
+    await page.waitForFunction(() => document.querySelectorAll('table.ledger thead th').length === 8);
+    await status('Live,');
+    assert.deepEqual(await page.locator('#ledger-rows > tr[id^="e"]').evaluateAll(rows => [...new Set(rows.map(r => r.cells.length))]), [8]);
     assert.deepEqual(errors, []);
-    console.log('PASS live Ledger: toggle, pause/resume (including before first event), rows, Details, 200-entry cap, theme, persistence, no console errors.');
+    // A fifth Live tab gets 429: the source closes and does not retry.
+    await page.click('#ledger-live');
+    const holder = await context.newPage();
+    await holder.goto(`${base}/admin/ledger`);
+    await holder.evaluate(() => {
+      window.held = [1, 2, 3, 4].map(() => new EventSource('/admin/ledger/live'));
+      return Promise.all(window.held.map(s => new Promise(resolve => { s.onopen = resolve; })));
+    });
+    await page.click('#ledger-live');
+    await status('Live stopped.');
+    assert.equal(await page.locator('#ledger-retry').isVisible(), true);
+    await holder.close();
+    await page.waitForTimeout(500);
+    await page.click('#ledger-retry');
+    await status('Live,');
+    assert.equal(await page.locator('#ledger-retry').isVisible(), false);
+    assert.ok(errors.every(e => e.includes('429')), errors.join('\n'));
+    console.log('PASS live Ledger: toggle, pause/resume (including before first event), rows, Details, 200-entry cap, pager, restore, late flags, mode switch, stopped stream, theme, persistence, no console errors.');
   } finally {
     if (browser) { await browser.close(); }
     server.kill('SIGTERM');

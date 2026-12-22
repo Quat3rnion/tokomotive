@@ -404,6 +404,12 @@ async fn batch_completion_accounts_once_with_frozen_discount_and_owned_output() 
             .await
             .unwrap();
     assert_eq!(rows, vec![("batch".into(), 100, 50, 100, 100)]);
+    // The Ledger counts Provider Keys from 0.
+    let key: i64 = sqlx::query_scalar("SELECT provider_key FROM ledger")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(key, 0);
     assert_eq!(
         h.request(
             reqwest::Method::GET,
