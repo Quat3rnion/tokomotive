@@ -2940,13 +2940,14 @@ async fn model_detail(
 /// The name of the Model that a form was rendered for. SQLite can give a
 /// deleted Model's id to a new Model, so `expect` must match when it is sent.
 /// The caller holds `settings_write`.
-fn listed_model(st: &AppState, id: i64, expect: Option<&str>) -> Result<String, Response> {
-    st.catalog()
-        .models
-        .iter()
-        .find(|m| m.id == id)
-        .map(|m| m.name.clone())
-        .filter(|name| expect.is_none_or(|e| e == name))
+async fn listed_model(st: &AppState, id: i64, expect: Option<&str>) -> Result<String, Response> {
+    // The database decides: the catalog in memory can be older than a row.
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM models WHERE id=?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+        .map_err(|e| internal(e.into()))?;
+    name.filter(|name| expect.is_none_or(|e| e == name))
         .ok_or_else(|| bad("This Model changed in another tab. Reload the page and try again."))
 }
 
@@ -2981,7 +2982,7 @@ async fn update_model(
     Form(f): Form<ModelForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    let old = match listed_model(&st, id, f.expect.as_deref()) {
+    let old = match listed_model(&st, id, f.expect.as_deref()).await {
         Ok(name) => name,
         Err(r) => return r,
     };
@@ -3125,7 +3126,7 @@ async fn delete_model(
     Form(f): Form<ExpectForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    let name = match listed_model(&st, id, f.expect.as_deref()) {
+    let name = match listed_model(&st, id, f.expect.as_deref()).await {
         Ok(name) => name,
         Err(r) => return r,
     };
@@ -3156,7 +3157,7 @@ async fn set_cost(
     Form(f): Form<CostForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
         return r;
     }
     let rates = match f.rates.card(CardUse::Cost) {
@@ -3276,7 +3277,7 @@ async fn set_price(
     Form(f): Form<PriceForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
         return r;
     }
     let spec = match f.spec() {
@@ -3305,7 +3306,7 @@ async fn set_team_price(
     Form(f): Form<PriceForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
         return r;
     }
     let team = match chosen_id(

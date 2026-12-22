@@ -80,7 +80,7 @@ async fn save_mapping(
     Form(f): Form<MappingForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
-    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()).await {
         return r;
     }
     let provider = f.models_dev_provider.trim();
