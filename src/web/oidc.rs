@@ -143,6 +143,8 @@ struct Pending {
     config: String,
     discovery: Discovery,
     link: Option<Link>,
+    /// The page to open after sign-in, checked with `safe_next`.
+    next: Option<String>,
 }
 struct Link {
     actor: i64,
@@ -471,16 +473,31 @@ fn limited() -> Response {
         .insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
     response
 }
-async fn start(State(st): State<AppState>, peer: Peer, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct Start {
+    #[serde(default)]
+    next: String,
+}
+async fn start(
+    State(st): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<Start>,
+) -> Response {
     if !initiation_allowed(&st, peer, None) {
         return limited();
     }
-    match begin(&st, &headers, None).await {
+    match begin(&st, &headers, None, safe_next(&q.next)).await {
         Ok(r) => r,
         Err(e) => failed(e),
     }
 }
-async fn begin(st: &AppState, headers: &HeaderMap, link: Option<Link>) -> Result<Response> {
+async fn begin(
+    st: &AppState,
+    headers: &HeaderMap,
+    link: Option<Link>,
+    next: Option<&str>,
+) -> Result<Response> {
     let c = config(st).await?;
     ensure!(c.enabled, "OIDC disabled");
     let d = cached_discovery(st, &c).await?;
@@ -545,6 +562,7 @@ async fn begin(st: &AppState, headers: &HeaderMap, link: Option<Link>) -> Result
             config: c.fingerprint(),
             discovery: d,
             link,
+            next: next.map(str::to_owned),
         },
     );
     Ok((
@@ -575,7 +593,13 @@ async fn callback(
 }
 
 /// A new same-origin navigation sends Strict cookies after the IdP redirect chain.
-fn complete(target: &'static str) -> Response {
+fn complete(target: &str) -> Response {
+    // `safe_next` allows quotes and angle brackets.
+    let target = target
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     (
         [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")],
         Html(format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={target}\"><title>Sign-in complete - Tokomotive</title></head><body><h1>Sign-in complete</h1><p><a href=\"{target}\">Continue to Tokomotive</a></p></body></html>")),
@@ -702,7 +726,7 @@ async fn finish(st: &AppState, headers: &HeaderMap, q: Callback) -> Result<Respo
         json!({"method":"oidc"}),
     )
     .await?;
-    let mut response = complete("/admin");
+    let mut response = complete(p.next.as_deref().and_then(safe_next).unwrap_or("/admin"));
     response
         .headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&session)?);
@@ -976,6 +1000,7 @@ async fn link(
             account: f.account_id,
             session_hash: db::hash_key(&session_cookie(&headers).unwrap_or_default()),
         }),
+        None,
     )
     .await
     {

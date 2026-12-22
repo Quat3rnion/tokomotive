@@ -795,7 +795,10 @@ async fn save(
     if set.rules.is_empty() && set.hook_url.is_empty() {
         message.push_str(" It has no rules, so it does nothing.");
     }
-    saved(&format!("/admin/guardrails#set-{set_id}"), &message)
+    saved(
+        &back_to(&headers, "/admin/guardrails", &format!("set-{set_id}")),
+        &message,
+    )
 }
 
 const OVER_LIMIT: &str = "This change would apply more than 256 rules to one request. Remove rules, or remove an attachment of the same Route, Team or Virtual Key.";
@@ -905,6 +908,7 @@ struct AttachForm {
 async fn attach(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<AttachForm>,
 ) -> Response {
@@ -987,13 +991,14 @@ async fn attach(
     }
     tryr!(tx.commit().await);
     saved(
-        &format!("/admin/guardrails#set-{id}"),
+        &back_to(&headers, "/admin/guardrails", &format!("set-{id}")),
         &format!("Rule set {name} attached to {target}."),
     )
 }
 async fn detach(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<Expect>,
 ) -> Response {
@@ -1017,7 +1022,7 @@ async fn detach(
             .await
     );
     saved(
-        &format!("/admin/guardrails#set-{set_id}"),
+        &back_to(&headers, "/admin/guardrails", &format!("set-{set_id}")),
         &format!("Attachment {target} of rule set {name} deleted."),
     )
 }

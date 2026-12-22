@@ -226,7 +226,7 @@ async fn save(
     } else {
         let id = old.map_or(0, |h| h.id);
         saved(
-            &format!("/admin/hooks#hook-{id}"),
+            &back_to(&headers, "/admin/hooks", &format!("hook-{id}")),
             &format!("Hook {name} saved."),
         )
     }
@@ -304,6 +304,7 @@ struct AttachForm {
 async fn attach(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<AttachForm>,
 ) -> Response {
@@ -371,7 +372,7 @@ async fn attach(
                 Err(r) => return r,
             };
             saved(
-                &format!("/admin/hooks#hook-{id}"),
+                &back_to(&headers, "/admin/hooks", &format!("hook-{id}")),
                 &format!("Hook {} attached to {target}.", hook.name),
             )
         }
@@ -390,6 +391,7 @@ async fn attach(
 async fn detach(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<Expect>,
 ) -> Response {
@@ -413,7 +415,7 @@ async fn detach(
             .await
     );
     saved(
-        &format!("/admin/hooks#hook-{hook_id}"),
+        &back_to(&headers, "/admin/hooks", &format!("hook-{hook_id}")),
         &format!("Attachment {target} of hook {name} deleted."),
     )
 }

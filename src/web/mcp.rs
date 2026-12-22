@@ -147,18 +147,30 @@ async fn listed(st: &AppState, id: i64, expect: Option<&str>) -> Result<Server, 
         .ok_or_else(|| form_error(STALE))
 }
 
-async fn create(admin: Admin, State(st): State<AppState>, Form(f): Form<ServerForm>) -> Response {
-    save(admin, &st, None, f).await
+async fn create(
+    admin: Admin,
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<ServerForm>,
+) -> Response {
+    save(admin, &st, &headers, None, f).await
 }
 async fn update(
     admin: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<ServerForm>,
 ) -> Response {
-    save(admin, &st, Some(id), f).await
+    save(admin, &st, &headers, Some(id), f).await
 }
-async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerForm) -> Response {
+async fn save(
+    Admin(account): Admin,
+    st: &AppState,
+    headers: &HeaderMap,
+    id: Option<i64>,
+    f: ServerForm,
+) -> Response {
     let _lock = st.settings_write.lock().await;
     let name = f.name.trim();
     // A stale form gets this answer before any validation message.
@@ -282,7 +294,11 @@ async fn save(Admin(account): Admin, st: &AppState, id: Option<i64>, f: ServerFo
     }
     tryr!(tx.commit().await);
     saved(
-        &format!("/admin/mcp#mcp-{}", id.unwrap_or(inserted)),
+        &back_to(
+            headers,
+            "/admin/mcp",
+            &format!("mcp-{}", id.unwrap_or(inserted)),
+        ),
         &message,
     )
 }
@@ -354,20 +370,28 @@ struct AccessForm {
 async fn key_access(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<AccessForm>,
 ) -> Response {
-    save_access(&st, "virtual_keys", id, f).await
+    save_access(&st, &headers, "virtual_keys", id, f).await
 }
 async fn team_access(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<AccessForm>,
 ) -> Response {
-    save_access(&st, "teams", id, f).await
+    save_access(&st, &headers, "teams", id, f).await
 }
-async fn save_access(st: &AppState, table: &str, id: i64, f: AccessForm) -> Response {
+async fn save_access(
+    st: &AppState,
+    headers: &HeaderMap,
+    table: &str,
+    id: i64,
+    f: AccessForm,
+) -> Response {
     if f.mcp_allow.len() > 32768 {
         return field_error("mcp_allow", "Choose fewer MCP tools.");
     }
@@ -413,7 +437,7 @@ async fn save_access(st: &AppState, table: &str, id: i64, f: AccessForm) -> Resp
         "Virtual Key"
     };
     saved(
-        &format!("{page}#{row}{id}"),
+        &back_to(headers, page, &format!("{row}{id}")),
         &format!("MCP access of {kind} {changed} saved."),
     )
 }
@@ -422,6 +446,7 @@ async fn choices(st: &AppState) -> anyhow::Result<Vec<pickers::Choice>> {
     for server in data::servers(&st.db).await? {
         let make = |name: String, detail: String| pickers::Choice {
             name,
+            label: String::new(),
             id: None,
             detail,
             tag: "",

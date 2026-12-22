@@ -129,6 +129,7 @@ struct CaptureForm {
 async fn route_capture(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<CaptureForm>,
 ) -> Response {
@@ -143,13 +144,14 @@ async fn route_capture(
         return form_error("This Route was renamed or deleted. Reload the page and try again.");
     }
     saved(
-        &format!("/admin/routes#r-{name}"),
+        &back_to(&headers, "/admin/routes", &format!("r-{name}")),
         &format!("Body capture setting of Route {name} saved."),
     )
 }
 async fn key_capture(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<CaptureForm>,
 ) -> Response {
@@ -160,7 +162,10 @@ async fn key_capture(
             .execute(&st.db)
             .await
     );
-    saved(&format!("/admin/keys#k{id}"), "Body capture setting saved.")
+    saved(
+        &back_to(&headers, "/admin/keys", &format!("k{id}")),
+        "Body capture setting saved.",
+    )
 }
 const WEBHOOK_GONE: &str = "This webhook was deleted. Reload the page and try again.";
 
@@ -1340,19 +1345,27 @@ impl RouteForm {
 async fn create_route(
     admin: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Form(f): Form<Vec<(String, String)>>,
 ) -> Response {
-    save_route(admin, st, None, RouteForm::from_pairs(f)).await
+    save_route(admin, st, headers, None, RouteForm::from_pairs(f)).await
 }
 async fn update_route(
     admin: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<Vec<(String, String)>>,
 ) -> Response {
-    save_route(admin, st, Some(name), RouteForm::from_pairs(f)).await
+    save_route(admin, st, headers, Some(name), RouteForm::from_pairs(f)).await
 }
-async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -> Response {
+async fn save_route(
+    _: Admin,
+    st: AppState,
+    headers: HeaderMap,
+    old: Option<String>,
+    f: RouteForm,
+) -> Response {
     let _guard = st.settings_write.lock().await;
     // A stale form must not reach the splice of its Deployment page.
     if let Some(name) = &old {
@@ -1601,10 +1614,23 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
     let verb = if added { "added" } else { "saved" };
-    saved(
-        &format!("/admin/routes#r-{}", route.name),
-        &format!("Route {} {verb}.", route.name),
-    )
+    let fragment = format!("r-{}", route.name);
+    let back = if added {
+        // The list of all Routes, at the page that holds the new one.
+        let before: i64 = tryr!(
+            sqlx::query_scalar("SELECT COUNT(*) FROM routes WHERE name<?")
+                .bind(&route.name)
+                .fetch_one(&st.db)
+                .await
+        );
+        match before / PageQuery::default().limit() + 1 {
+            1 => format!("/admin/routes#{fragment}"),
+            page => format!("/admin/routes?page={page}#{fragment}"),
+        }
+    } else {
+        back_to(&headers, "/admin/routes", &fragment)
+    };
+    saved(&back, &format!("Route {} {verb}.", route.name))
 }
 async fn delete_route(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let _guard = st.settings_write.lock().await;
@@ -2400,23 +2426,23 @@ async fn create_provider(
     headers: HeaderMap,
     Form(f): Form<ProviderForm>,
 ) -> Response {
-    let hx = headers.contains_key("hx-request");
-    save_provider(admin, st, None, f, hx).await
+    save_provider(admin, st, None, f, headers).await
 }
 async fn update_provider(
     admin: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<ProviderForm>,
 ) -> Response {
-    save_provider(admin, st, Some(name), f, false).await
+    save_provider(admin, st, Some(name), f, headers).await
 }
 async fn save_provider(
     Admin(account): Admin,
     st: AppState,
     old: Option<String>,
     mut f: ProviderForm,
-    hx: bool,
+    headers: HeaderMap,
 ) -> Response {
     use crate::provider::ProviderAuth;
     if !f.secret_reference.trim().is_empty() {
@@ -2796,16 +2822,19 @@ async fn save_provider(
             tryr!(crate::quota::recover_credentials(&st.db, &f.name, "default").await);
             crate::quota::emit_health_events(&st).await;
         }
-        return saved(&card_path(&f.name), &format!("Provider {} saved.", f.name));
+        return saved(
+            &card_path(&headers, &f.name),
+            &format!("Provider {} saved.", f.name),
+        );
     }
     drop(_oauth_guard);
     drop(guard);
-    after_add(st, f, hx).await
+    after_add(st, f, headers.contains_key("hx-request")).await
 }
 
-/// The card of a Provider on the Providers page.
-pub(super) fn card_path(name: &str) -> String {
-    format!("/admin/providers#p-{name}")
+/// The card of a Provider, on the list page that the save came from.
+pub(super) fn card_path(headers: &HeaderMap, name: &str) -> String {
+    back_to(headers, "/admin/providers", &format!("p-{name}"))
 }
 
 /// Saves the credentials of the guided form, then opens the new card or
@@ -2964,6 +2993,7 @@ struct KeyForm {
 async fn add_key(
     Admin(account): Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(mut f): Form<KeyForm>,
 ) -> Response {
@@ -2989,11 +3019,13 @@ async fn add_key(
         Ok(v) => v,
         Err(e) => return field_error("api_key", e),
     };
-    change_keys(st, name, None, Some(encoded), account.role == "owner").await
+    let back = card_path(&headers, &name);
+    change_keys(st, name, back, None, Some(encoded), account.role == "owner").await
 }
 async fn delete_key(
     Admin(account): Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((name, index)): Path<(String, usize)>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3003,11 +3035,13 @@ async fn delete_key(
         .into_iter()
         .find_map(|(k, v)| (k == "fingerprint").then_some(v));
     let remove = Some((index, fingerprint));
-    change_keys(st, name, remove, None, account.role == "owner").await
+    let back = card_path(&headers, &name);
+    change_keys(st, name, back, remove, None, account.role == "owner").await
 }
 async fn change_keys(
     st: AppState,
     name: String,
+    back: String,
     remove: Option<(usize, Option<String>)>,
     add: Option<String>,
     owner: bool,
@@ -3083,7 +3117,7 @@ async fn change_keys(
     } else {
         format!("Provider Key added to {name}.")
     };
-    saved(&card_path(&name), &message)
+    saved(&back, &message)
 }
 
 async fn recover_key(st: &AppState, name: &str, key: &str) -> anyhow::Result<()> {
@@ -3107,6 +3141,7 @@ struct KeyStrategyForm {
 async fn key_strategy(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<KeyStrategyForm>,
 ) -> Response {
@@ -3124,13 +3159,14 @@ async fn key_strategy(
     }
     tryr!(st.reload_settings().await);
     saved(
-        &card_path(&name),
+        &card_path(&headers, &name),
         &format!("Key Pool strategy of {name} saved."),
     )
 }
 async fn reenable_account(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((name, account)): Path<(String, String)>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
@@ -3152,7 +3188,7 @@ async fn reenable_account(
         .expect("circuits")
         .retain(|(provider, _), _| provider != &name);
     saved(
-        &card_path(&name),
+        &card_path(&headers, &name),
         &format!("Account of {name} re-enabled. The next request tests access."),
     )
 }
@@ -3225,6 +3261,7 @@ async fn save_global_egress(
 async fn save_provider_egress(
     _: Admin,
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Form(f): Form<EgressForm>,
 ) -> Response {
@@ -3279,7 +3316,10 @@ async fn save_provider_egress(
     st.set_router_table((*st.router_table()).clone());
     tryr!(st.refresh_secrets(true).await);
     tryr!(st.refresh_resolution_index().await);
-    saved(&card_path(&name), &format!("Egress proxy of {name} saved."))
+    saved(
+        &card_path(&headers, &name),
+        &format!("Egress proxy of {name} saved."),
+    )
 }
 
 async fn test_provider(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
