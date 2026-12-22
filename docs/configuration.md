@@ -340,9 +340,9 @@ Virtual Key attachments are stored in SQLite, not in the seed file.
 
 A rule set has at most 64 rules, and one request can combine at most 256
 rules from its Route, Team and Virtual Key. The dashboard refuses an
-attachment or a rule set change that would exceed this limit. A later change
-of a User's Team or a new Virtual Key is not checked. A rule set can have one
-attachment per target.
+attachment, a rule set change or a move of a User to a Team that would exceed
+this limit. A disabled rule set does not run and does not count. A rule set
+can have one attachment per target.
 
 The JSON import refuses a regex pattern with a line break, and a keyword with
 a line break or with spaces at its start or end, because the rule editor
@@ -811,8 +811,7 @@ Only an Owner can set retention in **Settings > Audit log**. The default is
 DELETE removes at most 5000 entries. The task yields between batches. The log covers
 dashboard operations, not direct database edits, environment recovery or
 background model-data sync. Export audit records separately if you need
-protection against database administrators. Dashboard OIDC sign-in is not
-implemented.
+protection against database administrators.
 
 ### Metrics token
 

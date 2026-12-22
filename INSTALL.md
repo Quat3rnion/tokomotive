@@ -235,7 +235,7 @@ curl -si -X POST --data-urlencode "password=$ADMIN_PW" -d "mode=full" $PROXY/set
 ```
 
 Use `mode=simple` for Simple Mode. Keep the printed password. Expected: a `303`
-redirect with `location: /admin/login`. Setup works once. A second request gets
+redirect with `location: /admin`. Setup works once. A second request gets
 HTTP 403.
 
 Log in. Store the session cookie in a file. Browser POSTs must come from the
@@ -261,6 +261,17 @@ finish. It holds a valid session.
 Every item below is a dashboard page. The `curl` commands post the same forms.
 All changes apply at once, without a restart.
 
+Some forms for existing items send an optional guard field. A script can omit
+it. If a script sends an old value, the Proxy refuses the form. The guard fields
+are:
+
+- `expect`: the current name of a hook, Guardrail rule set or MCP server.
+- `rev`: the revision of a Route form or request rules form.
+- `rendered_mode`: `full` or `simple`, on User, Team and Virtual Key forms.
+
+A refused form returns HTTP 400. With the header `HX-Request: true`, an error
+about one field has the form `<p data-field="name">message</p>`.
+
 ### 5.1 Provider
 
 On **Providers**, add a name, a kind (`openai` or `anthropic`), a base URL and a
@@ -279,8 +290,15 @@ Expected: `303`. Select **Test** on the page, or run the next command:
 curl -s -b cookies.txt -X POST $PROXY/admin/providers/openai/test
 ```
 
-Expected: `<p>Upstream status: 200</p>`. A status 401 means the Provider Key is
-wrong. The Proxy and the Provider answer, so the Provider step is correct.
+Expected:
+
+```html
+<p><span class="tag good">OK</span> Connected. The Provider answered 200 and accepted the first Provider Key. via direct connection</p>
+```
+
+The text after the last full stop names the egress connection. If the result
+says `The Provider refused the key (401)`, the Provider Key is wrong. The Proxy
+and the Provider answer, so the base URL is correct.
 
 ### 5.2 Model (optional in Simple Mode)
 
@@ -311,6 +329,7 @@ Expected: `303`.
 On **Routes**, add a Route. Enter the name that clients send, select a strategy
 (`priority`, `round_robin` or `weighted`) and add Deployment rows. Each row has a
 Provider, an upstream Model and a weight. Enter Fallback names as a comma list.
+Each Fallback must be the exact name of another Route, a Model or an alias.
 Use the dashboard for this step.
 
 ### 5.4 User and Virtual Key
@@ -319,12 +338,15 @@ Use the dashboard for this step.
 curl -s -o /dev/null -w '%{http_code}\n' -b cookies.txt -d "name=agent" $PROXY/admin/users
 USER_ID=$(sqlite3 data/tokomotive.db "select id from users where name='agent'")
 KEY=$(curl -s -b cookies.txt -d "user_id=$USER_ID&label=agent-key&allowed_models=" $PROXY/admin/keys \
-  | grep -o 'sk-toko-[0-9a-f]\{48\}')
+  | grep -o 'sk-toko-[0-9a-f]\{48\}' | head -n 1)
 echo "$KEY"
 ```
 
-Expected: `303`, then one line with `sk-toko-` and 48 hexadecimal characters. The page
-shows the key once. Save it at once. The Proxy keeps only a hash.
+Expected: `303`, then one line with `sk-toko-` and 48 hexadecimal characters. The
+response to the second request is HTTP 200. It is a page that shows only the new
+key and a **Done** link. The page contains the key more than once, so the command
+keeps the first match. The dashboard shows the key once. Save it at once. The
+Proxy keeps only a hash.
 
 Form fields of `POST /admin/keys`:
 
@@ -432,7 +454,7 @@ Check these points:
 curl -s $PROXY/metrics | grep llm_requests_total
 ```
 
-Expected: one line that starts with
+Expected: a `# TYPE` line, and one line that starts with
 `llm_requests_total{provider="openai",model="gpt-4o` and ends with `} 1`. If you
 set a metrics token on **Settings**, add
 `-H "Authorization: Bearer <token>"`.
@@ -509,7 +531,7 @@ a temporary database. They do not use port 3000 or port 4095.
 | HTTP 400 `invalid_request_error` with a Chat Completions request to an Anthropic Provider (or the reverse) | Translation does not support the request, for example `n` greater than 1. | Change the request. See "Routing and Translation" in [docs/usage.md](docs/usage.md#routing-and-translation). |
 | HTTP 502 `no provider is configured for this request`                                                    | No Provider can serve the request.                   | Add a Provider on **Providers**. Check that its kind fits the endpoint, or that a Route has Deployments. |
 | HTTP 502 `upstream request failed`                                                                       | The Proxy cannot connect to the Provider.            | Check the base URL and the network.                                                           |
-| `unpriced` is `1` in the Ledger Entry. The dashboard shows an **unpriced** notice.                       | The Model name in the request is not a configured Model, alias or `<name>-` prefix. | Add the Model on the **Models** page. Then select **Price unpriced entries** on the **Ledger** page (**Unpriced** tab). |
+| `unpriced` is `1` in the Ledger Entry. The dashboard shows an **unpriced** notice.                       | The Model name in the request is not a configured Model, alias or `<name>-` prefix. | Add the Model on the **Models** page. Then select **Price all Unpriced Entries** on the **Ledger** page (**Unpriced** tab). |
 | A change in `config.toml` has no effect.                                                                 | A seed file seeds once. It never changes existing items. | Change the item in the dashboard. See "Seeding" in [docs/configuration.md](docs/configuration.md). |
 | In Docker: the Proxy stops at start with a database error                                                | `/data` is not writable for uid 10001.               | Use a named volume (`-v tokomotive-data:/data`) or give uid 10001 write access to the host directory. |
 
