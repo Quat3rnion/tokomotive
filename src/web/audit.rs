@@ -273,7 +273,9 @@ async fn snapshot(st: &AppState, target: &str) -> anyhow::Result<String> {
                     "aliases",
                     "models_dev_provider",
                     "models_dev_model",
-                    "cost_pinned"
+                    "cost_pinned",
+                    "context_tokens",
+                    "max_output_tokens"
                 ],
                 "ORDER BY id"
             );

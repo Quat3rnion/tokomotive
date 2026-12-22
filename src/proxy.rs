@@ -390,18 +390,28 @@ async fn models_response(
         models: &auth.allowed_models,
         providers: &auth.allowed_providers,
     };
+    let mut reader = crate::models_dev::LimitReader::default();
+    let connected = st.model_sources.connected_providers();
     if let Some(id) = id {
-        let index = st.resolution_index.read().expect("resolution index");
-        let r = crate::resolve::resolve(&table, &catalog, &index, &id, access);
-        if r.allowed(access, &id, &catalog)
-            && let Some(owner) = r.owner(&table, &catalog, access)
-        {
-            return axum::Json(model_description(&r.canonical, &owner, anthropic)).into_response();
-        }
-        return model_not_found(
-            &crate::resolve::message(&table, &catalog, &index, &id, access, &r),
-            anthropic,
-        );
+        // The index lock ends with this block, before the limits are read.
+        let found = {
+            let index = st.resolution_index.read().expect("resolution index");
+            let r = crate::resolve::resolve(&table, &catalog, &index, &id, access);
+            match r.owner(&table, &catalog, access) {
+                Some(owner) if r.allowed(access, &id, &catalog) => Ok((r, owner)),
+                _ => Err(crate::resolve::message(
+                    &table, &catalog, &index, &id, access, &r,
+                )),
+            }
+        };
+        return match found {
+            Ok((r, owner)) => {
+                let limits = model_limits(&st, &table, &catalog, &connected, &mut reader, &r).await;
+                axum::Json(model_description(&r.canonical, &owner, anthropic, limits))
+                    .into_response()
+            }
+            Err(message) => model_not_found(&message, anthropic),
+        };
     }
     if anthropic && q.after_id.is_some() && q.before_id.is_some() {
         return formatted_error(
@@ -417,45 +427,55 @@ async fn models_response(
         1000
     };
     let reverse = anthropic && q.before_id.is_some();
-    let mut models = std::collections::BTreeMap::new();
-    let mut count = 0;
-    // Routing snapshots are already resident. Keep only one bounded response window.
-    for (name, owner) in crate::resolve::names(
-        &table,
-        &catalog,
-        &st.resolution_index.read().expect("resolution index"),
-        access,
-    ) {
-        if anthropic && q.after_id.as_ref().is_some_and(|after| &name <= after)
-            || anthropic && q.before_id.as_ref().is_some_and(|before| &name >= before)
-        {
-            continue;
+    // One read of the index gives the names and their resolutions, so the
+    // limits belong to the names that the key can list. The lock ends with
+    // this block, before the limits are read.
+    let (resolved, has_more) = {
+        let index = st.resolution_index.read().expect("resolution index");
+        let mut models = std::collections::BTreeMap::new();
+        let mut count = 0;
+        // Routing snapshots are already resident. Keep only one bounded response window.
+        for (name, owner) in crate::resolve::names(&table, &catalog, &index, access) {
+            if anthropic && q.after_id.as_ref().is_some_and(|after| &name <= after)
+                || anthropic && q.before_id.as_ref().is_some_and(|before| &name >= before)
+            {
+                continue;
+            }
+            count += 1;
+            models.insert(name, owner);
+            if models.len() > limit + 1 {
+                if reverse {
+                    models.pop_first();
+                } else {
+                    models.pop_last();
+                }
+            }
         }
-        count += 1;
-        models.insert(name, owner);
-        if models.len() > limit + 1 {
+        if !anthropic && count > 1000 {
+            tracing::warn!(count, cap = 1000, "OpenAI Model list exceeds server cap");
+        }
+        let has_more = models.len() > limit;
+        if has_more {
             if reverse {
                 models.pop_first();
             } else {
                 models.pop_last();
             }
         }
+        let resolved: Vec<_> = models
+            .into_iter()
+            .map(|(name, owner)| {
+                let r = crate::resolve::resolve(&table, &catalog, &index, &name, access);
+                (name, owner, r)
+            })
+            .collect();
+        (resolved, has_more)
+    };
+    let mut data: Vec<Value> = Vec::with_capacity(resolved.len());
+    for (name, owner, r) in resolved {
+        let limits = model_limits(&st, &table, &catalog, &connected, &mut reader, &r).await;
+        data.push(model_description(&name, &owner, anthropic, limits));
     }
-    if !anthropic && count > 1000 {
-        tracing::warn!(count, cap = 1000, "OpenAI Model list exceeds server cap");
-    }
-    let has_more = models.len() > limit;
-    if has_more {
-        if reverse {
-            models.pop_first();
-        } else {
-            models.pop_last();
-        }
-    }
-    let data: Vec<Value> = models
-        .into_iter()
-        .map(|(name, owner)| model_description(&name, &owner, anthropic))
-        .collect();
     if anthropic {
         axum::Json(json!({"first_id": data.first().map(|m| &m["id"]), "last_id": data.last().map(|m| &m["id"]), "data":data, "has_more":has_more})).into_response()
     } else {
@@ -463,12 +483,119 @@ async fn models_response(
     }
 }
 
-fn model_description(name: &str, owner: &str, anthropic: bool) -> Value {
-    if anthropic {
-        json!({"type":"model", "id":name, "display_name":name, "created_at":"1970-01-01T00:00:00Z"})
-    } else {
-        json!({"id":name, "object":"model", "created":0, "owned_by":owner})
+/// The context length and the output limit that the model list reports for
+/// one resolved name. An unknown value is `None`.
+///
+/// For each Deployment that the name can reach, a value comes from the first
+/// source that has it: the catalog Model (the operator set it), models.dev,
+/// and for the context length only, the model list of the Provider as the
+/// model picker last read it. A Route reports the smallest known value of
+/// its Deployments and Fallbacks.
+async fn model_limits(
+    st: &AppState,
+    table: &crate::routing::RouterTable,
+    catalog: &Catalog,
+    connected: &[Provider],
+    reader: &mut crate::models_dev::LimitReader,
+    r: &crate::resolve::Resolution,
+) -> crate::models_dev::TokenLimits {
+    use crate::resolve::Target;
+    let of_route = |route: &crate::routing::Route| {
+        route
+            .deployments
+            .iter()
+            .map(|d| (d.provider.clone(), d.model.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut deployments = Vec::new();
+    match &r.target {
+        Some(Target::Route(name)) => {
+            let find = |name: &str| table.routes.iter().find(|route| route.name == name);
+            if let Some(route) = find(name) {
+                deployments.extend(of_route(route));
+                for fallback in &route.fallbacks {
+                    if let Some(route) = find(fallback) {
+                        deployments.extend(of_route(route));
+                    } else if let Some(m) = catalog.resolve(fallback) {
+                        deployments.push((m.provider.clone(), m.name.clone()));
+                    }
+                }
+            }
+        }
+        Some(Target::Model { provider, model }) => {
+            deployments.push((provider.clone(), model.clone()));
+        }
+        None => {}
     }
+    let known = |n: Option<i64>| n.filter(|n| *n > 0);
+    let smallest = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let (mut context, mut output) = (None, None);
+    for (provider, model) in &deployments {
+        // The exact name only. The dated-ID rule of the price lookup would
+        // give `gpt-4o-mini` the limits of `gpt-4o`.
+        let entry = catalog.models.iter().find(|m| {
+            &m.provider == provider && (&m.name == model || m.aliases.iter().any(|a| a == model))
+        });
+        let set = (
+            known(entry.and_then(|m| m.context_tokens)),
+            known(entry.and_then(|m| m.max_output_tokens)),
+        );
+        let dev = match (set, entry) {
+            // The operator set both limits. No other source can change them.
+            ((Some(_), Some(_)), _) => Ok((None, None)),
+            (_, Some(m)) => reader.model(&st.db, m.id).await,
+            (_, None) => reader.upstream(&st.db, provider, model).await,
+        };
+        let (dev_context, dev_output) = dev.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "models.dev limits are not available");
+            (None, None)
+        });
+        let listed = || {
+            let provider = connected.iter().find(|p| &p.name == provider)?;
+            i64::try_from(st.model_sources.cached_context(provider, model)?).ok()
+        };
+        context = smallest(
+            context,
+            set.0.or(known(dev_context)).or_else(|| known(listed())),
+        );
+        output = smallest(output, set.1.or(known(dev_output)));
+    }
+    (context, output)
+}
+
+/// One entry of the model list. A known limit adds a field with the name of
+/// the response format: Anthropic has `max_input_tokens` and `max_tokens`.
+/// OpenAI has no such fields, so these are `context_length` and
+/// `max_output_tokens`. An unknown limit adds no field.
+fn model_description(
+    name: &str,
+    owner: &str,
+    anthropic: bool,
+    (context, output): crate::models_dev::TokenLimits,
+) -> Value {
+    let (mut model, context_key, output_key) = if anthropic {
+        (
+            json!({"type":"model", "id":name, "display_name":name, "created_at":"1970-01-01T00:00:00Z"}),
+            "max_input_tokens",
+            "max_tokens",
+        )
+    } else {
+        (
+            json!({"id":name, "object":"model", "created":0, "owned_by":owner}),
+            "context_length",
+            "max_output_tokens",
+        )
+    };
+    if let Some(n) = context {
+        model[context_key] = json!(n);
+    }
+    if let Some(n) = output {
+        model[output_key] = json!(n);
+    }
+    model
 }
 
 /// Headers that are not copied between client and upstream.

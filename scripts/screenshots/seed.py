@@ -69,6 +69,8 @@ for name, provider, aliases, rates in MODELS:
     post("/admin/models", dict(Z, name=name, provider=provider, aliases=aliases, **rates))
 html = s.get(B + "/admin/models", timeout=30).text
 ids = {m.group(2): m.group(1) for m in re.finditer(r'href="/admin/models/(\d+)"[^>]*>([^<]+)<', html)}
+# The Model page shows the token limits that the operator set on a Model.
+post(f"/admin/models/{ids['claude-sonnet-5-5']}", {"name": "claude-sonnet-5-5", "provider": "anthropic", "aliases": "sonnet", "context_tokens": "200000", "max_output_tokens": "64000"})
 post("/admin/teams", {"name": "Research"})
 post("/admin/teams", {"name": "Product"})
 post(f"/admin/models/{ids['claude-sonnet-5-5']}/price", dict(Z, mode="markup", markup_percent="25"))

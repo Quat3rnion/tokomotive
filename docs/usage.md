@@ -1433,6 +1433,27 @@ also work, without an index entry. An
 unknown `{id}` gets HTTP 404. These requests do not count against Rate Limits and
 do not make Ledger Entries.
 
+An entry shows the context length and the output limit of the model, in
+tokens, when Tokomotive knows them:
+
+| Format | Context length | Output limit |
+| --- | --- | --- |
+| OpenAI | `context_length` | `max_output_tokens` |
+| Anthropic | `max_input_tokens` | `max_tokens` |
+| Gemini | `inputTokenLimit` | `outputTokenLimit` |
+
+For each limit, Tokomotive uses the first source that has a value:
+
+1. The **Context length** and **Output limit** fields on the Model page.
+2. The models.dev data: of the Model, or of the Provider for a model ID that
+   has no catalog Model.
+3. For the context length only: the model list of the Provider, if the model
+   picker read that list after the last start.
+
+An entry has no field for a limit that no source has. A Route shows the
+smallest known value of its Deployments and Fallbacks. Route rules do not
+change this value.
+
 Lists use Model names in ascending order. A Route replaces a catalog Model
 with the same name. Provider Access also limits the names in the list.
 

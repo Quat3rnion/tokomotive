@@ -201,6 +201,35 @@ async fn connected_models_dev_names_use_configured_provider_and_merge_live_metad
     assert_eq!(ids(&qualified)[0], "work/gpt-4o");
 }
 
+/// The model list has no request of its own to a Provider. It shows the
+/// context length that the Provider list had when the picker last read it.
+#[tokio::test]
+async fn model_list_reports_the_context_length_of_the_provider_list() {
+    let a = app().await;
+    let (base, _) = upstream(vec!["gpt-4o".into(), "plain".into()], Duration::ZERO).await;
+    a.provider("work", &base, "api_key").await;
+    let user = db::create_user(&a.st.db, "u", None, None, false)
+        .await
+        .unwrap();
+    let (_, key) = db::create_key(&a.st.db, user, "k", None).await.unwrap();
+    let model = |id: &'static str| {
+        let request =
+            a.c.get(format!("{}/v1/models/work/{id}", a.url))
+                .bearer_auth(&key);
+        async move {
+            let r = request.send().await.unwrap();
+            assert_eq!(r.status(), 200, "{id}");
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let before = model("gpt-4o").await;
+    assert!(before.get("context_length").is_none(), "{before}");
+    a.json("/admin/search/models?q=gpt-4o&provider=work").await;
+    assert_eq!(model("gpt-4o").await["context_length"], 128000);
+    let plain = model("plain").await;
+    assert!(plain.get("context_length").is_none(), "{plain}");
+}
+
 #[tokio::test]
 async fn models_dev_ranks_before_applying_the_source_limit() {
     let a = app().await;

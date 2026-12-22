@@ -198,6 +198,8 @@ struct Connections {
 /// The registered model sources.
 pub struct Registry {
     sources: RwLock<Vec<Arc<dyn ModelSource>>>,
+    /// The Provider source, also for the context lengths of the model list.
+    provider: ProviderSource,
     connections: RwLock<Option<Connections>>,
     connection_lock: tokio::sync::Mutex<()>,
 }
@@ -205,14 +207,16 @@ pub struct Registry {
 impl Registry {
     /// The built-in sources. Other modules add one line here.
     pub fn with_builtin() -> Self {
+        let provider = ProviderSource::default();
         let sources: Vec<Box<dyn ModelSource>> = vec![
             Box::new(RouteSource),
             Box::new(CatalogSource),
-            Box::new(ProviderSource::default()),
+            Box::new(provider.clone()),
             Box::new(crate::models_dev::Source::default()),
         ];
         Registry {
             sources: RwLock::new(sources.into_iter().map(Arc::from).collect()),
+            provider,
             connections: RwLock::new(None),
             connection_lock: tokio::sync::Mutex::new(()),
         }
@@ -321,6 +325,12 @@ impl Registry {
             .flat_map(|s| s.cached_models(providers))
             .take(crate::resolve::MAX_OFFERS)
             .collect()
+    }
+
+    /// The context length of a model in the list that was last read from a
+    /// Provider. This reads memory only and never starts a request.
+    pub fn cached_context(&self, provider: &crate::state::Provider, model: &str) -> Option<u64> {
+        self.provider.cached_context(provider, model)
     }
 
     /// A non-selectable picker note, from the same credential snapshot.
@@ -484,6 +494,7 @@ struct Cached {
 
 /// The live `GET {base}/v1/models` of API-key Providers. Subscription
 /// Providers are never queried. Results are cached per Provider.
+#[derive(Clone)]
 pub struct ProviderSource {
     cache: Arc<RwLock<HashMap<String, Cached>>>,
     /// One fetch at a time per Provider.
@@ -629,6 +640,21 @@ impl ProviderSource {
             let ttl = if c.ok { self.ttl } else { self.failure_ttl };
             c.stamp == stamp(p) && c.at.elapsed() < ttl
         })
+    }
+
+    /// The context length of a model in the list that was last read from
+    /// this Provider. `None` if the list was not read with the current base
+    /// URL and key, or has no value for the model. A Gemini list has the
+    /// prefix `models/` on each ID.
+    pub fn cached_context(&self, provider: &crate::state::Provider, model: &str) -> Option<u64> {
+        let cache = self.cache.read().expect("provider model cache");
+        cache
+            .get(&provider.name)
+            .filter(|c| c.stamp == stamp(provider))?
+            .models
+            .iter()
+            .find(|m| m.id == model || m.id.strip_prefix("models/") == Some(model))
+            .and_then(|m| m.context)
     }
 }
 

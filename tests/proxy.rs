@@ -2725,3 +2725,187 @@ async fn sessions_survive_restart_and_logout_ends_them() {
         .unwrap();
     assert_eq!(r.status(), 303);
 }
+
+/// The models.dev limits of `openai/gpt-4o`, and of one model ID that has
+/// no catalog Model.
+async fn seed_models_dev_limits(e: &Env) {
+    sqlx::query("INSERT OR IGNORE INTO models_dev_providers(id,name,api,npm,doc) VALUES('openai','OpenAI','','','')")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    for (id, context, output) in [("gpt-4o", 200000, 9000), ("no-catalog-model", 4096, 512)] {
+        sqlx::query("INSERT OR REPLACE INTO models_dev_models(provider,id,name,canonical_model_id,context,output_limit,details) VALUES('openai',?,?,?,?,?,'{}')")
+            .bind(id)
+            .bind(id)
+            .bind(id)
+            .bind(context)
+            .bind(output)
+            .execute(&e.st.db)
+            .await
+            .unwrap();
+    }
+}
+
+async fn listed_model(e: &Env, path: &str, anthropic: bool, id: &str) -> Value {
+    let mut request = e.http.get(format!("{}{path}", e.proxy));
+    request = if anthropic {
+        request
+            .header("x-api-key", "sk-alice")
+            .header("anthropic-version", "2023-06-01")
+    } else {
+        request.bearer_auth("sk-alice")
+    };
+    let list: Value = request.send().await.unwrap().json().await.unwrap();
+    list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the list"))
+        .clone()
+}
+
+#[tokio::test]
+async fn model_list_reports_each_limit_from_the_operator_then_models_dev() {
+    let e = env().await;
+    seed_models_dev_limits(&e).await;
+    // The operator set only the context length. The output limit comes from
+    // the models.dev model that the Model is mapped to.
+    sqlx::query("UPDATE models SET context_tokens=100000,models_dev_provider='openai',models_dev_model='gpt-4o' WHERE name='gpt-4o'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    e.st.reload_catalog().await.unwrap();
+    let gpt = listed_model(&e, "/v1/models", false, "gpt-4o").await;
+    assert_eq!(gpt["context_length"], 100000, "the operator value wins");
+    assert_eq!(gpt["max_output_tokens"], 9000, "models.dev fills the rest");
+    // A longer model ID is a different model. It does not get these limits.
+    let mini: Value = e
+        .http
+        .get(format!("{}/v1/models/openai/gpt-4o-mini", e.proxy))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mini["id"], "openai/gpt-4o-mini");
+    assert!(mini.get("context_length").is_none(), "{mini}");
+    // No source knows a limit of this Model, so the list has no limit field.
+    let embedding = listed_model(&e, "/v1/models", false, "text-embedding-3-small").await;
+    let keys: Vec<_> = embedding.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["created", "id", "object", "owned_by"]);
+    // Each response format uses its own field names.
+    let gpt = listed_model(&e, "/v1/models", true, "gpt-4o").await;
+    assert_eq!(gpt["max_input_tokens"], 100000);
+    assert_eq!(gpt["max_tokens"], 9000);
+    assert!(gpt.get("context_length").is_none(), "{gpt}");
+    let gemini: Value = e
+        .http
+        .get(format!("{}/v1beta/models", e.proxy))
+        .header("x-goog-api-key", "sk-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gpt = gemini["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "models/gpt-4o")
+        .expect("gpt-4o listed");
+    assert_eq!(gpt["inputTokenLimit"], 100000);
+    assert_eq!(gpt["outputTokenLimit"], 9000);
+    let single: Value = e
+        .http
+        .get(format!("{}/v1/models/gpt-4o", e.proxy))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single["context_length"], 100000);
+    assert_eq!(single["max_output_tokens"], 9000);
+}
+
+#[tokio::test]
+async fn model_list_reports_the_smallest_known_limits_of_a_route() {
+    let e = env_with_routes(
+        r#"
+[[routes]]
+name = "multi"
+deployments = [
+  { provider = "openai", model = "gpt-4o" },
+  { provider = "openai", model = "text-embedding-3-small" },
+]
+fallbacks = ["spare"]
+
+[[routes]]
+name = "spare"
+deployments = [{ provider = "pool", model = "no-catalog-model" }]
+"#,
+    )
+    .await;
+    seed_models_dev_limits(&e).await;
+    // The Fallback has no catalog Model. Its limits come from the models.dev
+    // identity of its Provider.
+    sqlx::query("UPDATE models_dev_providers SET api=(SELECT base_url FROM providers WHERE name='pool') WHERE id='openai'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE models SET context_tokens=128000,max_output_tokens=300 WHERE name='gpt-4o'",
+    )
+    .execute(&e.st.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE models SET context_tokens=8192 WHERE name='text-embedding-3-small'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    e.st.reload_catalog().await.unwrap();
+    let multi = listed_model(&e, "/v1/models", false, "multi").await;
+    assert_eq!(multi["owned_by"], "router");
+    assert_eq!(
+        multi["context_length"], 4096,
+        "the Fallback is the smallest"
+    );
+    assert_eq!(multi["max_output_tokens"], 300, "512 is known, 300 is less");
+    let spare = listed_model(&e, "/v1/models", false, "spare").await;
+    assert_eq!(spare["context_length"], 4096);
+    assert_eq!(spare["max_output_tokens"], 512);
+}
+
+#[tokio::test]
+async fn model_list_reads_models_dev_limits_by_the_provider_identity() {
+    let e = env().await;
+    seed_models_dev_limits(&e).await;
+    // Before the Provider has a models.dev identity, no limit is known.
+    let gpt = listed_model(&e, "/v1/models", false, "gpt-4o").await;
+    assert!(gpt.get("context_length").is_none(), "{gpt}");
+    sqlx::query("UPDATE models_dev_providers SET api=(SELECT base_url FROM providers WHERE name='openai') WHERE id='openai'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    let gpt = listed_model(&e, "/v1/models", false, "gpt-4o").await;
+    assert_eq!(gpt["context_length"], 200000);
+    assert_eq!(gpt["max_output_tokens"], 9000);
+    // A provider/model name with no catalog Model matches the exact ID.
+    let direct: Value = e
+        .http
+        .get(format!("{}/v1/models/pool/no-catalog-model", e.proxy))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(direct["context_length"], 4096);
+    assert_eq!(direct["max_output_tokens"], 512);
+}

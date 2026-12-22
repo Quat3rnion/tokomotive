@@ -567,6 +567,61 @@ async fn a_model_name_can_be_corrected_and_has_no_comma() {
 }
 
 #[tokio::test]
+async fn a_model_form_checks_saves_and_keeps_the_token_limits() {
+    let a = app().await;
+    let id = a.model("m", &[]).await;
+    let path = format!("/admin/models/{id}");
+    let limits = format!(
+        "SELECT COALESCE(context_tokens,'none')||'/'||COALESCE(max_output_tokens,'none') FROM models WHERE id={id}"
+    );
+    for (field, value) in [
+        ("context_tokens", "0"),
+        ("context_tokens", "-5"),
+        ("max_output_tokens", "1.5"),
+        ("max_output_tokens", "many"),
+    ] {
+        a.refused(
+            &path,
+            &[("name", "m"), ("provider", "p"), (field, value)],
+            field,
+            "must be a whole number above 0",
+        )
+        .await;
+    }
+    assert_eq!(a.text(&limits).await, "none/none");
+    a.ok(
+        &path,
+        &[
+            ("name", "m"),
+            ("provider", "p"),
+            ("context_tokens", " 128000 "),
+            ("max_output_tokens", "4096"),
+        ],
+    )
+    .await;
+    assert_eq!(a.text(&limits).await, "128000/4096");
+    let page = a.page(&path).await;
+    assert!(page.contains(
+        r#"name="context_tokens" type="number" min="1" step="1" inputmode="numeric" value="128000""#
+    ));
+    assert!(page.contains(r#"name="max_output_tokens" type="number" min="1" step="1" inputmode="numeric" value="4096""#));
+    // A request without the fields keeps the values.
+    a.ok(&path, &[("name", "m"), ("provider", "p")]).await;
+    assert_eq!(a.text(&limits).await, "128000/4096");
+    // An empty field removes its value.
+    a.ok(
+        &path,
+        &[("name", "m"), ("provider", "p"), ("context_tokens", "")],
+    )
+    .await;
+    assert_eq!(a.text(&limits).await, "none/4096");
+    assert_eq!(
+        a.st.catalog().resolve("m").unwrap().max_output_tokens,
+        Some(4096)
+    );
+}
+
+#[tokio::test]
 async fn a_model_is_deleted_only_without_references() {
     let a = app().await;
     let id = a.model("m", &[("input", "1"), ("output", "2")]).await;
