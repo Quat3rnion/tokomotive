@@ -536,3 +536,18 @@ async fn a_sync_takes_the_tier_rates_that_models_dev_supplies() {
     assert_eq!(card.tiers[1].rates.cache_write_5m, 5_000_000);
     assert_eq!(card.tiers[1].rates.cache_write_1h, 5_000_000);
 }
+
+// Every form that changes an existing Model sends the rendered name.
+#[tokio::test]
+async fn model_forms_send_the_rendered_name() {
+    let a = app().await;
+    let id = a.model("guarded").await;
+    let html = a.page(&format!("/admin/models/{id}")).await;
+    let forms = html.matches("<form").count();
+    let guarded = html
+        .matches(r#"<input type="hidden" name="expect" value="guarded">"#)
+        .count();
+    // The header has one more form: Log out.
+    assert!(forms >= 2, "{forms}");
+    assert_eq!(guarded, forms - 1, "{forms} forms, {guarded} guarded");
+}
