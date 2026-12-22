@@ -513,7 +513,8 @@ async fn oidc_real_login_maps_groups_changes_roles_and_preserves_local_owner() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("Change password"));
+    // A Single sign-on account has no password to change.
+    assert!(!html.contains("Change password"));
     assert_eq!(
         b.get(&format!("{}/admin/settings/oidc", a.url))
             .await

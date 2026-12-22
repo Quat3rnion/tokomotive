@@ -98,7 +98,7 @@
         {% if p.auth != "api_key" %}<p class="hint" id="p-{{ p.name }}-fixed">{% if p.auth == "github_copilot" || p.auth == "kimi_code" %}Select the API format for the models you use.{% else %}A {{ p.auth_label }} Provider uses a fixed API format.{% endif %}{% if p.auth == "entra" %} Set its Azure resource URL, for example https://RESOURCE.openai.azure.com/openai (without /v1).{% else %} Its base URL is fixed.{% endif %}</p>{% endif %}
     {% if p.kind == "bedrock" %}
     <div class="row">
-      <div class="field"><label for="p-{{ p.name }}-region">AWS region</label><input id="p-{{ p.name }}-region" name="aws_region" value="{{ p.aws_region }}" required pattern="[a-z]{2}(-[a-z]+){1,3}-[0-9]"></div>
+      <div class="field"><label for="p-{{ p.name }}-region">AWS region</label><input id="p-{{ p.name }}-region" name="aws_region" value="{{ p.aws_region }}" required pattern="[a-z]{2}(\-[a-z]+){1,3}\-[0-9]"></div>
       <div class="field grow"><label for="p-{{ p.name }}-access">AWS access key ID</label><input id="p-{{ p.name }}-access" type="password" name="aws_access_key" autocomplete="off"></div>
       <div class="field grow"><label for="p-{{ p.name }}-secret">AWS secret access key</label><input id="p-{{ p.name }}-secret" type="password" name="aws_secret_key" autocomplete="new-password"></div>
       <div class="field grow"><label for="p-{{ p.name }}-token">AWS session token (optional)</label><input id="p-{{ p.name }}-token" type="password" name="aws_session_token" autocomplete="off"></div>

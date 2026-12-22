@@ -81,23 +81,25 @@ async function exporter_fields_and_gov_policy_work_in_the_browser() {
     await form.locator('[name=endpoint]').fill(`http://127.0.0.1:${mock.address().port}`);
     await form.locator('[name=allow_private]').check();
     await form.getByRole('button', { name: 'Add exporter', exact: true }).click();
-    await page.waitForURL('**/admin/settings#exporters');
+    await page.waitForURL('**/admin/settings#exporter-1');
     form = page.locator('#exporter-1 [data-exporter-form]');
     await form.waitFor();
     assert.equal(await form.locator('[name=spans]').isDisabled(), true);
     assert.equal(await form.locator('[name=api_key]').inputValue(), '');
     assert.equal((await page.content()).includes(key), false);
     await page.getByRole('button', { name: 'Test sample', exact: true }).click();
-    await page.waitForFunction(() => document.getElementById('ex1-result').textContent.includes('"outcome":"sent"'));
+    await page.waitForFunction(() => document.getElementById('ex1-result').textContent.includes('Test sample sent.'));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].path, '/api/v2/series');
     assert.equal(calls[0].headers['dd-api-key'], key);
     await form.locator('[name=kind]').selectOption('maxim');
     await form.locator('[name=repo_id]').fill('browser-repository');
+    // A new vendor needs its own key.
+    await form.locator('[name=api_key]').fill(key);
     await form.getByRole('button', { name: 'Save exporter', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('ex1-result').textContent === 'Not tested.');
     await page.getByRole('button', { name: 'Test sample', exact: true }).click();
-    await page.waitForFunction(() => document.getElementById('ex1-result').textContent.includes('"outcome":"sent"'));
+    await page.waitForFunction(() => document.getElementById('ex1-result').textContent.includes('Test sample sent.'));
     assert.equal(calls.length, 2);
     assert.equal(calls[1].path, '/v1/logs/batch');
     assert.equal(calls[1].headers['x-maxim-api-key'], key);
@@ -128,7 +130,7 @@ async function exporter_fields_and_gov_policy_work_in_the_browser() {
     }
     await locked.locator('[name=sample_rate]').fill('0.5');
     await locked.getByRole('button', { name: 'Save exporter', exact: true }).click();
-    await adminPage.waitForURL('**/admin/settings#exporters');
+    await adminPage.waitForURL('**/admin/settings#exporter-*');
     locked = adminPage.locator('#exporter-2 [data-exporter-form]');
     assert.equal(await locked.locator('[name=sample_rate]').inputValue(), '0.5');
     assert.equal(await locked.locator('input[type=checkbox][name=include_bodies]').isChecked(), true,

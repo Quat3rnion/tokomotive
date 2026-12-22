@@ -44,31 +44,51 @@ async fn save(_: Admin, State(st): State<AppState>, Form(f): Form<StoreForm>) ->
             "vault" | "aws-sm" | "gcp-sm" | "bws" | "bw"
         )
     {
-        return form_error(
+        return field_error(
+            "name",
             "Use a store name with 1 to 64 letters, digits, underscores or hyphens, and choose a type.",
         );
     }
     let _guard = st.settings_write.lock().await;
     let previous = tryr!(secrets::stores(&st.db).await);
     let old = previous.iter().find(|s| s.name == f.name);
+    // Only the "Add a store" form sends `new`; the edit forms replace by name.
+    if f.new.is_some() && old.is_some() {
+        return field_error(
+            "name",
+            "A store with this name exists. Edit it above, or use another name.",
+        );
+    }
     if old.is_none() && previous.len() >= 64 {
         return form_error("At most 64 secret stores are allowed.");
     }
-    let store = tryform!(f.prepare(old, &st.secret_key));
+    let store = match f.prepare(old, &st.secret_key) {
+        Ok(store) => store,
+        Err(e) => {
+            return match form::field_of(e) {
+                Some(field) => field_error(field, e),
+                None => form_error(e),
+            };
+        }
+    };
     if !(1..=86400).contains(&store.refresh_secs) {
-        return form_error("Refresh must be 1 to 86400 seconds.");
+        return field_error("refresh_secs", "Refresh must be 1 to 86400 seconds.");
     }
     if let Err(e) = secrets::adapters::validate_address(&store, &st.egress).await {
-        return form_error(e);
+        return field_error("address", address_problem(e.0));
     }
-    for option in ["identity_url", "token_url", "api_url"] {
+    for (option, field) in [
+        ("identity_url", "bws_identity_url"),
+        ("token_url", "options"),
+        ("api_url", "bws_api_url"),
+    ] {
         if let Some(address) = store.option(option) {
             let target = Store {
                 address,
                 ..store.clone()
             };
             if let Err(e) = secrets::adapters::validate_address(&target, &st.egress).await {
-                return form_error(e);
+                return field_error(field, address_problem(e.0));
             }
         }
     }
@@ -85,18 +105,40 @@ async fn save(_: Admin, State(st): State<AppState>, Form(f): Form<StoreForm>) ->
         .bind(&store.name).bind(&store.kind).bind(&store.address).bind(&store.credentials).bind(&store.options).bind(store.allow_private).bind(store.is_default).bind(store.refresh_secs).execute(&mut *tx).await);
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
-    saved("/admin/settings/secrets", "Secret store saved.")
+    saved(
+        &format!("/admin/settings/secrets#store-{}", store.name),
+        &format!("Secret store {} saved.", store.name),
+    )
 }
 async fn delete(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let _guard = st.settings_write.lock().await;
     tryr!(
         sqlx::query("DELETE FROM secret_stores WHERE name=?")
-            .bind(name)
+            .bind(&name)
             .execute(&st.db)
             .await
     );
     tryr!(st.reload_settings().await);
-    saved("/admin/settings/secrets", "Secret store deleted.")
+    saved(
+        "/admin/settings/secrets",
+        &format!("Secret store {name} deleted."),
+    )
+}
+
+/// A network policy failure of an address, as a sentence for its field.
+pub(super) fn address_problem(failure: &str) -> &'static str {
+    match failure {
+        "store DNS unavailable" => "The host name does not resolve. Check the address.",
+        "store DNS timeout" => "The host name lookup timed out. Check the network and try again.",
+        "invalid store address" => {
+            "Enter an HTTP or HTTPS address without credentials or a fragment."
+        }
+        "egress unavailable" => "The global egress proxy is not available. Check its settings.",
+        f if f.starts_with("store address denied") => {
+            "This address is not allowed. Use HTTPS, or allow private addresses."
+        }
+        _ => "Cannot use this address. Check it and try again.",
+    }
 }
 
 async fn store_choices(_: Admin, State(st): State<AppState>) -> Response {

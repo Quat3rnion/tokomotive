@@ -37,6 +37,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/admin/settings/password", post(change_password))
         .route("/admin/settings/mode", post(save_mode))
         .route("/admin/settings/alerts", post(save_alert))
+        .route("/admin/settings/alerts/thresholds", post(save_thresholds))
         .route("/admin/settings/alerts/{id}/test", post(test_alert))
         .route("/admin/settings/alerts/{id}/delete", post(delete_alert))
         .route("/admin/settings/observability", post(save_observability))
@@ -87,8 +88,33 @@ async fn save_observability(
         body_cap: f.body_cap,
         retention_days: f.retention_days,
     };
+    if (s.enabled || !s.endpoint.is_empty())
+        && !reqwest::Url::parse(&s.endpoint).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+    {
+        return field_error(
+            "endpoint",
+            "Use an HTTP or HTTPS collector URL without credentials.",
+        );
+    }
     if let Err(e) = crate::observability::save(&st.db, &st.secret_key, &s).await {
-        return form_error(e);
+        let message = e.to_string();
+        if !message.to_ascii_lowercase().contains("header") {
+            return form_error(message);
+        }
+        // Parser messages from the HTTP library are not for the page.
+        return field_error(
+            "headers",
+            if message.ends_with('.') {
+                message.as_str()
+            } else {
+                "Use one Header: value per line."
+            },
+        );
     }
     st.observability.configure(s);
     saved(
@@ -136,45 +162,97 @@ async fn key_capture(
     );
     saved(&format!("/admin/keys#k{id}"), "Body capture setting saved.")
 }
+const WEBHOOK_GONE: &str = "This webhook was deleted. Reload the page and try again.";
+
 async fn save_alert(_: Admin, State(st): State<AppState>, Form(f): Form<AlertForm>) -> Response {
     let _guard = st.settings_write.lock().await;
     if let Some(value) = &f.thresholds
         && let Err(e) = crate::alerts::parse_thresholds(value)
     {
-        return form_error(e);
+        return field_error("thresholds", e);
     }
-    if let Err(e) = crate::alerts::save(&st, f.id, &f.url, &f.format, f.enabled.is_some()).await {
-        return form_error(e);
-    }
+    let (id, host) =
+        match crate::alerts::save(&st, f.id, &f.url, &f.format, f.enabled.is_some()).await {
+            Ok(saved) => saved,
+            Err(e) if e.to_string().contains("URL") => return field_error("url", e),
+            Err(e) => return form_error(e),
+        };
     if let Some(value) = f.thresholds {
         tryr!(store::put(&st.db, "alert_thresholds", &value).await);
     }
-    saved("/admin/settings#alerts", "Alert settings saved.")
+    saved(
+        &format!("/admin/settings#hook-{id}"),
+        &format!(
+            "Webhook {host} {}.",
+            if f.id.is_some() { "saved" } else { "added" }
+        ),
+    )
+}
+#[derive(Deserialize)]
+struct ThresholdForm {
+    thresholds: String,
+}
+/// The thresholds are one setting that all webhooks share.
+async fn save_thresholds(
+    _: Admin,
+    State(st): State<AppState>,
+    Form(f): Form<ThresholdForm>,
+) -> Response {
+    let _guard = st.settings_write.lock().await;
+    if let Err(e) = crate::alerts::parse_thresholds(&f.thresholds) {
+        return field_error("thresholds", e);
+    }
+    tryr!(store::put(&st.db, "alert_thresholds", &f.thresholds).await);
+    saved(
+        "/admin/settings#alerts",
+        "Alert thresholds saved for all webhooks.",
+    )
 }
 async fn test_alert(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+    let hook: Option<(String, bool)> = tryr!(
+        sqlx::query_as("SELECT host,enabled FROM alert_webhooks WHERE id=?")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await
+    );
+    let host = match hook {
+        None => return form_error(WEBHOOK_GONE),
+        Some((_, false)) => {
+            return form_error("Enable this webhook and save it before you send a test.");
+        }
+        Some((host, true)) => host,
+    };
     crate::alerts::emit_to(
         &st,
         crate::alerts::Event::new("test", "operator", "Tokomotive test alert"),
         Some(id),
     );
     saved(
-        "/admin/settings#alerts",
-        "Test alert queued. Reload to see the delivery status.",
+        &format!("/admin/settings#hook-{id}"),
+        &format!("Test alert queued for {host}. Reload to see the delivery status."),
     )
 }
 async fn delete_alert(_: Admin, State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    tryr!(
-        sqlx::query("DELETE FROM alert_webhooks WHERE id=?")
+    let host: Option<String> = tryr!(
+        sqlx::query_scalar("DELETE FROM alert_webhooks WHERE id=? RETURNING host")
             .bind(id)
-            .execute(&st.db)
+            .fetch_optional(&st.db)
             .await
     );
-    saved("/admin/settings#alerts", "Webhook deleted.")
+    match host {
+        Some(host) => saved(
+            "/admin/settings#alerts",
+            &format!("Webhook {host} deleted."),
+        ),
+        None => form_error(WEBHOOK_GONE),
+    }
 }
 
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsPage {
+    local_login: bool,
+    sso: bool,
     exporters: Vec<crate::exporters::Exporter>,
     route_choices: Option<Vec<db::ControlChoice>>,
     egress_label: String,
@@ -194,11 +272,13 @@ struct SettingsPage {
     markup: f64,
     metrics_set: bool,
 }
-async fn settings_page(_: Admin, State(st): State<AppState>) -> Response {
+async fn settings_page(admin: Admin, State(st): State<AppState>) -> Response {
     let settings = st.settings();
     let mut exporters = tryr!(crate::exporters::list(&st.db).await);
     exporters.push(crate::exporters::Exporter::blank());
     render(SettingsPage {
+        local_login: tryr!(accounts::local_login(&st, admin.0.id).await).unwrap_or(false),
+        sso: tryr!(super::oidc::label(&st).await).is_some(),
         exporters,
         route_choices: tryr!(db::small_choices(&st.db, "routes").await),
         egress_label: st
@@ -366,6 +446,33 @@ impl SettingsPage {
     fn jitter(&self) -> &'static str {
         jitter_value(&self.settings.provider_defaults)
     }
+    fn delivered(&self, hook: &crate::alerts::Webhook) -> String {
+        hook.last_delivery_at
+            .and_then(super::views::stamp_opt)
+            .map(|s| format!(", {}", s.text))
+            .unwrap_or_default()
+    }
+}
+
+/// The form field that a [`ServerForm::parse`] message is about.
+fn server_field(message: &str) -> Option<&'static str> {
+    [
+        ("upstream timeout", "upstream_timeout_secs"),
+        ("reserved output tokens", "reserve_output_tokens"),
+        ("session days", "session_days"),
+        ("audio upload", "audio_upload_limit_mib"),
+        ("file upload", "file_upload_limit_mib"),
+        ("failure threshold", "failure_threshold"),
+        ("the cooldown", "cooldown_secs"),
+        ("maximum attempts", "max_attempts"),
+        ("quota threshold", "quota_exhausted_percent"),
+        ("affinity lifetime", "session_affinity_ttl_secs"),
+        ("affinity capacity", "session_affinity_capacity"),
+        ("Route for unknown model names", "unknown_model_route"),
+    ]
+    .into_iter()
+    .find(|(part, _)| message.contains(part))
+    .map(|(_, field)| field)
 }
 
 #[derive(Deserialize)]
@@ -523,7 +630,12 @@ async fn save_settings(
     cfg.server.file_upload_limit_mib = st.settings().file_upload_limit_mib;
     let (cfg, mut settings) = match f.parse(cfg, &st.settings().mode) {
         Ok(v) => v,
-        Err(e) => return form_error(e),
+        Err(e) => {
+            return match server_field(&e.to_string()) {
+                Some(field) => field_error(field, e),
+                None => form_error(e),
+            };
+        }
     };
     settings.cache = st.settings().cache.clone();
     settings.writer_timeout_secs = f
@@ -532,10 +644,11 @@ async fn save_settings(
     settings.ledger_spool_max_bytes = f
         .ledger_spool_max_bytes
         .unwrap_or(st.settings().ledger_spool_max_bytes);
-    if !(1..=3600).contains(&settings.writer_timeout_secs)
-        || !(1..=1_073_741_824).contains(&settings.ledger_spool_max_bytes)
-    {
-        return form_error("Use 1 to 3600 writer wait seconds and 1 to 1073741824 spool bytes.");
+    if !(1..=3600).contains(&settings.writer_timeout_secs) {
+        return field_error("writer_timeout_secs", "Use 1 to 3600 writer wait seconds.");
+    }
+    if !(1..=1_073_741_824).contains(&settings.ledger_spool_max_bytes) {
+        return field_error("ledger_spool_max_bytes", "Use 1 to 1073741824 spool bytes.");
     }
     if let Some(n) = f.cache_max_entries {
         settings.cache.max_entries = n;
@@ -548,9 +661,22 @@ async fn save_settings(
     }
     if let Some(n) = f.cache_hit_price_micros {
         if n < 0 {
-            return form_error("Cache hit Price must be 0 or more microdollars.");
+            return field_error(
+                "cache_hit_price_micros",
+                "Cache hit Price must be 0 or more microdollars.",
+            );
         }
         settings.cache.hit_price_micros = n;
+    }
+    // /metrics reads the token from an Authorization header and trims it.
+    let token = &f.metrics_token;
+    if f.clear_metrics_token.is_none()
+        && (token.trim() != token || !token.bytes().all(|b| (b' '..=b'~').contains(&b)))
+    {
+        return field_error(
+            "metrics_token",
+            "Use visible ASCII characters, without spaces at the start or end.",
+        );
     }
     let token = if f.clear_metrics_token.is_some() {
         None
@@ -575,8 +701,14 @@ async fn save_settings(
     );
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
-    tryr!(crate::cache::maintain(&st.db, &settings.cache).await);
-    saved("/admin/settings", "Settings saved.")
+    // The settings are committed. The periodic purge applies the limits later.
+    if let Err(e) = crate::cache::maintain(&st.db, &settings.cache).await {
+        tracing::warn!(error = %e, "cache maintenance deferred");
+    }
+    saved(
+        "/admin/settings#server",
+        "Server and router settings saved.",
+    )
 }
 
 #[derive(Deserialize)]
@@ -604,7 +736,7 @@ async fn save_mode(_: Admin, State(st): State<AppState>, Form(f): Form<ModeForm>
             .await
     );
     tryr!(st.reload_settings().await);
-    saved("/admin/settings", message)
+    saved("/admin/settings#mode", message)
 }
 
 #[derive(Deserialize)]
@@ -618,11 +750,17 @@ async fn change_password(
     Form(f): Form<PasswordForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    if !tryr!(accounts::local_login(&st, admin.0.id).await).unwrap_or(false) {
+        return field_error("current_password", accounts::NO_PASSWORD);
+    }
     if f.password.chars().count() < 8 {
-        return form_error("Use at least 8 characters for the new password.");
+        return field_error(
+            "password",
+            "Use at least 8 characters for the new password.",
+        );
     }
     if !store::verify_password(&f.current_password, &admin.0.password_hash) {
-        return form_error("Incorrect current password.");
+        return field_error("current_password", "Incorrect current password.");
     }
     let hash = tryr!(store::hash_password(&f.password));
     let mut tx = tryr!(db::begin_write(&st.db, "account_password").await);
@@ -3038,16 +3176,16 @@ async fn save_global_egress(
             .map(|v| st.secret_key.decrypt(&v))
             .transpose(),
         "custom" => Ok(Some(f.proxy_url)),
-        _ => return form_error("Choose None or Custom proxy."),
+        _ => return field_error("mode", "Choose None or Custom proxy."),
     };
     let proxy = tryr!(proxy);
     if f.mode == "custom" && proxy.is_none() {
-        return form_error("Enter a proxy URL.");
+        return field_error("proxy_url", "Enter a proxy URL.");
     }
     if let Some(value) = &proxy
         && let Err(e) = crate::egress::ProxyUrl::parse(value)
     {
-        return form_error(e);
+        return field_error("proxy_url", e);
     }
     let policy = match crate::egress::Policy::prepare(
         &st.db,
@@ -3080,6 +3218,7 @@ async fn save_global_egress(
     st.egress.replace(policy);
     st.set_router_table((*st.router_table()).clone());
     tryr!(st.refresh_secrets(true).await);
+    tryr!(st.refresh_resolution_index().await);
     saved("/admin/settings#egress", "Global egress proxy saved.")
 }
 
@@ -3139,6 +3278,7 @@ async fn save_provider_egress(
     st.egress.replace(policy);
     st.set_router_table((*st.router_table()).clone());
     tryr!(st.refresh_secrets(true).await);
+    tryr!(st.refresh_resolution_index().await);
     saved(&card_path(&name), &format!("Egress proxy of {name} saved."))
 }
 

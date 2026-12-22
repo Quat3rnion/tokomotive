@@ -68,7 +68,7 @@ GET /admin/provider-form?type=ID&name= returns it for the picker.
   <fieldset class="stack">
     <legend>AWS credentials</legend>
     <div class="row">
-      <div class="field"><label for="np-aws-region">AWS region</label><input id="np-aws-region" name="aws_region" value="us-east-1" required pattern="[a-z]{2}(-[a-z]+){1,3}-[0-9]" autocomplete="off" spellcheck="false" aria-describedby="np-aws-region-help"><p class="hint" id="np-aws-region-help">For example us-east-1 or eu-central-1. It sets the AWS host.</p></div>
+      <div class="field"><label for="np-aws-region">AWS region</label><input id="np-aws-region" name="aws_region" value="us-east-1" required pattern="[a-z]{2}(\-[a-z]+){1,3}\-[0-9]" autocomplete="off" spellcheck="false" aria-describedby="np-aws-region-help"><p class="hint" id="np-aws-region-help">For example us-east-1 or eu-central-1. It sets the AWS host.</p></div>
       <div class="field grow"><label for="np-access">AWS access key ID</label><input id="np-access" type="password" name="aws_access_key" required autocomplete="off" spellcheck="false"></div>
       <div class="field grow"><label for="np-secret">AWS secret access key</label><input id="np-secret" type="password" name="aws_secret_key" required autocomplete="new-password" spellcheck="false"></div>
       <div class="field grow"><label for="np-token">AWS session token (optional)</label><input id="np-token" type="password" name="aws_session_token" autocomplete="off" spellcheck="false"></div>

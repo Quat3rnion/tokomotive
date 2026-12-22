@@ -324,58 +324,96 @@ async fn save(
         let r = get(&format!("role_{n}"));
         if !group.is_empty() {
             if group.len() > 256 || !role(&r) || c.mappings.iter().any(|m| m.group == group) {
-                return bad("Use a unique group name and choose Owner, Admin or Viewer.");
+                return field_error(
+                    &format!("group_{n}"),
+                    "Use a unique group name and choose Owner, Admin or Viewer.",
+                );
             }
             c.mappings.push(Mapping { group, role: r });
         }
     }
-    if !matches!(
-        c.token_auth.as_str(),
-        "client_secret_basic" | "client_secret_post"
-    ) || !matches!(c.default_role.as_str(), "deny" | "admin" | "viewer")
-        || c.groups_claim.is_empty()
-        || c.groups_claim.len() > 128
-        || c.button_label.is_empty()
-        || c.button_label.len() > 80
-        || c.scopes.len() > 1024
-        || !c.scopes.split_whitespace().any(|s| s == "openid")
-    {
-        return bad(
-            "Choose token authentication, a default role, a groups claim, a button label, and scopes that include openid.",
-        );
+    let invalid = [
+        (
+            !matches!(
+                c.token_auth.as_str(),
+                "client_secret_basic" | "client_secret_post"
+            ),
+            "token_auth",
+            "Choose a token endpoint authentication method.",
+        ),
+        (
+            !matches!(c.default_role.as_str(), "deny" | "admin" | "viewer"),
+            "default_role",
+            "Choose a role for users when no group matches.",
+        ),
+        (
+            c.groups_claim.is_empty() || c.groups_claim.len() > 128,
+            "groups_claim",
+            "Enter a groups claim name with at most 128 characters.",
+        ),
+        (
+            c.button_label.is_empty() || c.button_label.len() > 80,
+            "button_label",
+            "Enter a button label with at most 80 characters.",
+        ),
+        (
+            c.scopes.len() > 1024 || !c.scopes.split_whitespace().any(|s| s == "openid"),
+            "scopes",
+            "Enter scopes that include openid.",
+        ),
+    ];
+    if let Some((_, field, message)) = invalid.into_iter().find(|(bad, ..)| *bad) {
+        return field_error(field, message);
     }
     if !get("client_secret").is_empty() {
         c.client_secret = tryr!(st.secret_key.encrypt(&get("client_secret")));
     }
-    if c.enabled
-        && (c.client_id.is_empty() || c.client_id.len() > 512 || c.client_secret.is_empty())
-    {
-        return bad("Set the client ID and client secret before you enable Single sign-on.");
+    if c.enabled && (c.client_id.is_empty() || c.client_id.len() > 512) {
+        return field_error(
+            "client_id",
+            "Set the client ID before you enable Single sign-on.",
+        );
+    }
+    if c.enabled && c.client_secret.is_empty() {
+        return field_error(
+            "client_secret",
+            "Set the client secret before you enable Single sign-on.",
+        );
     }
     if !c.public_base_url.is_empty() {
-        let u = tryform!(url(&c.public_base_url));
+        let Ok(u) = url(&c.public_base_url) else {
+            return field_error(
+                "public_base_url",
+                "Enter the public base URL as an HTTP or HTTPS address.",
+            );
+        };
         if !matches!(u.path(), "" | "/") || u.query().is_some() {
-            return bad("Use the public base URL without a path or query.");
+            return field_error(
+                "public_base_url",
+                "Use the public base URL without a path or query.",
+            );
         }
         if let Err(e) = client(&c, &c.public_base_url).await {
-            return form_error(e);
+            return field_error("public_base_url", network_problem(&e));
         }
     } else if c.enabled {
-        return bad("Set the public base URL.");
+        return field_error("public_base_url", "Set the public base URL.");
     }
     if !c.issuer.is_empty() {
-        let u = tryform!(url(&c.issuer));
+        let Ok(u) = url(&c.issuer) else {
+            return field_error("issuer", "Enter the issuer as an HTTP or HTTPS address.");
+        };
         if u.query().is_some() {
-            return bad("The issuer URL cannot have a query.");
+            return field_error("issuer", "The issuer URL cannot have a query.");
         }
         if c.enabled
             && let Err(e) = discover(&c).await
         {
             tracing::warn!(error=%e,"OIDC discovery validation failed");
-            return bad("OIDC discovery failed. Check the issuer and network settings.");
+            return field_error("issuer", network_problem(&e));
         }
     } else if c.enabled {
-        return bad("Set the issuer URL.");
+        return field_error("issuer", "Set the issuer URL.");
     }
     tryr!(crate::settings::put(&st.db, SETTINGS, &tryr!(serde_json::to_string(&c))).await);
     st.dashboard
@@ -388,6 +426,16 @@ async fn save(
     *st.dashboard.oidc.discovery.lock().expect("OIDC discovery") = None;
     tryr!(audit(&st,&actor,"oidc.settings","Single sign-on settings saved.",json!({}),json!({"enabled":c.enabled,"jit":c.jit,"default_role":c.default_role,"mappings":c.mappings,"dashboard_https":c.dashboard_https})).await);
     saved("/admin/settings/oidc", "Single sign-on settings saved.")
+}
+/// Why the public base URL or the issuer cannot be used.
+fn network_problem(e: &anyhow::Error) -> &'static str {
+    if let Some(failure) = e.downcast_ref::<crate::secrets::Failure>() {
+        super::secrets::address_problem(failure.0)
+    } else if e.to_string() == "OIDC request failed" {
+        "Cannot connect to the issuer. Check the issuer URL and the network."
+    } else {
+        "OIDC discovery failed. Check the issuer and network settings."
+    }
 }
 fn failed(error: anyhow::Error) -> Response {
     // Error contexts below are static, or library validation codes. No response bodies or claims.
@@ -901,6 +949,12 @@ async fn link(
     if actor.id != f.account_id && actor.role != "owner" {
         return page_error(StatusCode::FORBIDDEN, "You can link only your own account.");
     }
+    if !tryr!(config(&st).await).enabled {
+        return page_error(
+            StatusCode::UNAUTHORIZED,
+            "Single sign-on is not enabled. Ask an Owner to set it up.",
+        );
+    }
     if !initiation_allowed(&st, peer, Some(actor.id)) {
         return limited();
     }
@@ -937,6 +991,7 @@ struct AccountPage {
     username: String,
     enabled: bool,
     linked: i64,
+    local_login: bool,
 }
 async fn account_page(Admin(account): Admin, State(st): State<AppState>) -> Response {
     let c = tryr!(config(&st).await);
@@ -946,7 +1001,9 @@ async fn account_page(Admin(account): Admin, State(st): State<AppState>) -> Resp
             .fetch_one(&st.db)
             .await
     );
+    let local_login = tryr!(super::accounts::local_login(&st, account.id).await);
     render(AccountPage {
+        local_login: local_login.unwrap_or(false),
         base: Base::new(&st),
         id: account.id,
         username: account.username,
