@@ -729,7 +729,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       <li><a href="/admin/keys" {% block nav_keys %}{% endblock %}>Keys</a></li>
       <li><a href="/admin/mcp" {% block nav_mcp %}{% endblock %}>MCP servers</a></li>
       <li class="gs"><a href="/admin/settings" {% block nav_settings %}{% endblock %}>Settings</a></li>
-      {% if !base.viewer %}<li><a href="/admin/audit">Audit log</a></li>{% endif %}
+      {% if !base.viewer %}<li><a href="/admin/audit" {% block nav_audit %}{% endblock %}>Audit log</a></li>{% endif %}
     </ul>
   </nav>
   {% endif %}
@@ -774,6 +774,35 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     }
     return s;
   };
+  // 7. Wide or tall tables: a named, focusable scroll region.
+  const scrollRegions = root => {
+    root.querySelectorAll('.scroll').forEach(s => {
+      const wide = s.scrollWidth > s.clientWidth + 1;
+      if (s.hasAttribute('tabindex') || !(wide || s.scrollHeight > s.clientHeight + 1)) { return; }
+      s.tabIndex = 0;
+      s.setAttribute('role', 'region');
+      if (!s.hasAttribute('aria-label') && !s.hasAttribute('aria-labelledby')) {
+        let h = s.previousElementSibling;
+        while (h && !/^H[1-4]$/.test(h.tagName)) { h = h.previousElementSibling; }
+        const cap = s.querySelector('caption');
+        s.setAttribute('aria-label', ((h && h.textContent) || (cap && cap.textContent) || 'Table').trim() + (wide ? ' (scrolls sideways)' : ' (scrolls)'));
+      }
+    });
+  };
+  // A closed <details> has no size: measure it when it opens.
+  document.addEventListener('toggle', e => { if (e.target.open) { scrollRegions(e.target); } }, true);
+  // The main nav scrolls on narrow screens: keep the current page in view
+  // without a scroll of the page.
+  const showCurrent = () => {
+    const a = document.querySelector('header nav a[aria-current]');
+    if (!a) { return; }
+    const nav = a.closest('nav');
+    const link = a.getBoundingClientRect();
+    const box = nav.getBoundingClientRect();
+    if (link.right > box.right) { nav.scrollLeft += link.right - box.right; }
+    else if (link.left < box.left) { nav.scrollLeft -= box.left - link.left; }
+  };
+  htmx.onLoad(showCurrent);
   const enhance = root => {
     const forms = root.matches && root.matches('form') ? [root] : root.querySelectorAll('form');
     forms.forEach(f => {
@@ -791,18 +820,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     });
     // 10. Row editors start closed.
     root.querySelectorAll('[data-collapse]').forEach(el => { el.hidden = true; });
-    // 7. Wide tables: a named, focusable scroll region.
-    root.querySelectorAll('.scroll').forEach(s => {
-      if (s.hasAttribute('tabindex') || s.scrollWidth <= s.clientWidth + 1) { return; }
-      s.tabIndex = 0;
-      s.setAttribute('role', 'region');
-      if (!s.hasAttribute('aria-label') && !s.hasAttribute('aria-labelledby')) {
-        let h = s.previousElementSibling;
-        while (h && !/^H[1-4]$/.test(h.tagName)) { h = h.previousElementSibling; }
-        const cap = s.querySelector('caption');
-        s.setAttribute('aria-label', ((h && h.textContent) || (cap && cap.textContent) || 'Table').trim() + ' (scrolls sideways)');
-      }
-    });
+    scrollRegions(root);
   };
   htmx.onLoad(enhance);
 
@@ -810,14 +828,15 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   // 1. An error about one field: show it after that field.
   const homes = new WeakMap();
   let slots = 0;
+  const clearInvalid = (f, slot) => {
+    f.removeAttribute('aria-invalid');
+    f.removeAttribute('data-invalid');
+    const ids = (f.getAttribute('aria-describedby') || '').split(' ').filter(x => x && (!slot || x !== slot.id));
+    if (ids.length) { f.setAttribute('aria-describedby', ids.join(' ')); } else { f.removeAttribute('aria-describedby'); }
+  };
   const unmark = form => {
     const s = slotFor(form);
-    form.querySelectorAll('[data-invalid]').forEach(f => {
-      f.removeAttribute('aria-invalid');
-      f.removeAttribute('data-invalid');
-      const ids = (f.getAttribute('aria-describedby') || '').split(' ').filter(x => x && x !== s.id);
-      if (ids.length) { f.setAttribute('aria-describedby', ids.join(' ')); } else { f.removeAttribute('aria-describedby'); }
-    });
+    form.querySelectorAll('[data-invalid]').forEach(f => clearInvalid(f, s));
     const home = homes.get(s);
     if (home && home.parent.isConnected) { home.parent.insertBefore(s, home.next && home.next.parentNode === home.parent ? home.next : null); }
     homes.delete(s);
@@ -842,8 +861,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
   document.addEventListener('input', e => {
     const f = e.target;
     if (f.hasAttribute && f.hasAttribute('data-invalid')) {
-      f.removeAttribute('aria-invalid');
-      f.removeAttribute('data-invalid');
+      clearInvalid(f, f.form && f.form.querySelector('.form-error'));
     }
   });
   document.addEventListener('htmx:beforeRequest', e => {
@@ -1227,10 +1245,12 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       } else if (strict && total !== null) {
         // 12. The endpoint sends the number of all matches.
         const more = total - found.length;
-        if (!opts.length) {
+        if (more > 0) {
+          text = opts.length
+            ? `Showing ${opts.length} of ${total}. Type to search ${more} more.`
+            : `All ${found.length} listed choices are selected. Type to search ${more} more.`;
+        } else if (!opts.length) {
           text = q ? 'No matches. Try another name.' : (taken.length ? 'All choices are in the list.' : 'Nothing to choose yet.');
-        } else if (more > 0) {
-          text = `Showing ${found.length} of ${total}. Type to search ${more} more.`;
         } else {
           text = `${opts.length} ${q ? 'result' : 'choice'}${opts.length === 1 ? '' : 's'}.`;
         }
@@ -1255,6 +1275,13 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       }
       if (text) { toko.say(text); }
     };
+    // The query or scope changed: Enter must not choose an old result.
+    const invalidate = () => {
+      if (ctrl) { ctrl.abort(); ctrl = null; }
+      setActive(-1);
+      items = [];
+      want = 0;
+    };
     const load = () => {
       clearTimeout(timer);
       const raw = input.value;
@@ -1265,8 +1292,13 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       const sf = scopeField();
       const scope = sf ? sf.value.trim() : '';
       let s = src.split(',').filter(Boolean);
-      // A scoped field with no Provider yet: no provider/model ids.
-      if (sf && !scope) { s = s.filter(x => x !== 'provider'); }
+      // A scoped field with no Provider yet: no Provider-derived suggestions
+      // (their ids can be provider/model).
+      if (sf && !scope && !endpoint) {
+        s = s.filter(x => x !== 'provider' && x !== 'models.dev');
+        // An empty src means all sources, so do not search at all.
+        if (!s.length) { show([], q, '', false, '', 'Choose a Provider to see its models, or type a name.'); return; }
+      }
       const url = endpoint ? `${endpoint}?q=${encodeURIComponent(q)}${sf ? `&provider=${encodeURIComponent(scope)}` : ''}` : `/admin/search/models?q=${encodeURIComponent(q)}&provider=${encodeURIComponent(scope)}&src=${encodeURIComponent(s.join(','))}&limit=20`;
       if (ctrl) { ctrl.abort(); }
       ctrl = new AbortController();
@@ -1333,6 +1365,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
         parts.map(x => x.trim()).filter(Boolean).forEach(addChip);
         input.value = rest.trimStart();
       }
+      invalidate();
       clearTimeout(timer);
       timer = setTimeout(load, free ? 0 : 200);
     });
@@ -1371,10 +1404,13 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
     cb.addEventListener('focusout', e => {
       if (cb.contains(e.relatedTarget)) { return; }
       // A typed name in another case becomes the listed name.
-      if (entity && !multi) {
-        const v = input.value.trim().toLowerCase();
-        const same = v && items.find(o => o.dataset.value.toLowerCase() === v);
-        if (same && same.dataset.value !== committed) { setValue(same.dataset.value); }
+      const v = input.value.trim();
+      if (entity && !multi && v && v !== committed) {
+        // Names can differ only in case: an exact name wins, else only a
+        // single match is safe.
+        const alike = items.filter(o => o.dataset.value.toLowerCase() === v.toLowerCase());
+        const same = alike.find(o => o.dataset.value === v) || (alike.length === 1 && alike[0]);
+        if (same) { setValue(same.dataset.value); }
       }
       close();
     });
@@ -1385,7 +1421,7 @@ pre.code.wrap { white-space:pre-wrap; overflow-wrap:anywhere; align-self:stretch
       const o = e.target.closest('li[role=option]');
       if (o) { choose(o); }
     });
-    cb.toko = { rescope: () => { if (!pop.hidden) { load(); } }, set: v => { if (!multi) { setValue(v); } } };
+    cb.toko = { rescope: () => { invalidate(); if (!pop.hidden) { load(); } }, set: v => { if (!multi) { setValue(v); } } };
   };
 
   const scan = root => {

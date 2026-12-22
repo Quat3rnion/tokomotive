@@ -601,7 +601,12 @@ fn section_names(html: &str, marker: &str) -> Vec<String> {
 fn usage_names(html: &str) -> Vec<String> {
     html.split("<tr><th scope=\"row\">")
         .skip(1)
-        .map(|s| s.split("</th>").next().unwrap().to_owned())
+        .map(|s| {
+            let cell = s.split("</th>").next().unwrap();
+            // Rows with a Ledger filter are links.
+            let text = cell.strip_suffix("</a>").and_then(|c| c.split_once('>'));
+            text.map_or(cell, |(_, name)| name).to_owned()
+        })
         .collect()
 }
 

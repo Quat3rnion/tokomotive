@@ -177,6 +177,9 @@ impl Base {
 #[template(path = "login.html")]
 pub struct LoginPage {
     pub base: Base,
+    pub username: String,
+    /// The page to open after sign-in, already validated. Empty for none.
+    pub next: String,
     pub error: Option<String>,
     pub sso: Option<String>,
 }
@@ -229,10 +232,9 @@ impl Range {
             Range::Month => 86_400,
         }
     }
-    pub fn since(self) -> i64 {
-        let now = Utc::now().timestamp();
-        let b = self.bucket();
-        (now - self.span()) / b * b + b
+    /// The exact start of the range that ends at `now`.
+    pub fn since(self, now: i64) -> i64 {
+        now - self.span()
     }
 }
 
@@ -293,6 +295,9 @@ fn error_tone(t: &Totals) -> (&'static str, &'static str) {
 }
 
 pub struct GroupView {
+    /// The Ledger with this row as the filter. None for a Team (the Ledger
+    /// has no Team filter) and for an unknown name.
+    pub href: Option<String>,
     pub key: String,
     pub requests: String,
     pub errors: String,
@@ -313,6 +318,25 @@ pub struct GroupView {
     pub latency: String,
     pub ttft: String,
     pub tps: String,
+}
+
+/// The UTC day of a Unix time, as the Ledger day filter reads it.
+pub fn day(ts_s: i64) -> String {
+    Utc.timestamp_opt(ts_s, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// The Ledger address for one Usage row. `group` is model, provider or user.
+pub fn ledger_href(group: &str, key: &str, from: &str) -> Option<String> {
+    if key.is_empty() || !matches!(group, "model" | "provider" | "user") {
+        return None;
+    }
+    Some(crate::pagination::link(
+        "/admin/ledger",
+        &[(group, Some(key.into())), ("from", Some(from.into()))],
+    ))
 }
 
 /// One "By ..." table. Image columns show only when a row uses images.
@@ -376,6 +400,7 @@ impl GroupView {
         let key = &group.key;
         let t = &group.t;
         GroupView {
+            href: None,
             key: if key.is_empty() {
                 "(unknown)".into()
             } else {
@@ -495,6 +520,8 @@ pub struct OverviewPage {
     pub groups: Vec<GroupTable>,
     pub unpriced: i64,
     pub estimated: i64,
+    /// The first day of the range, for the Ledger day filter.
+    pub since_day: String,
 }
 
 pub struct OverviewData<'a> {
@@ -509,6 +536,8 @@ pub struct OverviewData<'a> {
     pub unpriced: i64,
     pub estimated: i64,
     pub setup: SetupState,
+    /// The end of the range: the same instant that the queries used.
+    pub now: i64,
 }
 
 impl OverviewPage {
@@ -612,14 +641,15 @@ impl OverviewPage {
 
         // Fill empty buckets so the time axis is continuous.
         let b = range.bucket();
-        let now = Utc::now().timestamp();
+        let now = d.now;
         let mut labels = vec![];
         let mut axis = vec![];
         let (mut cost, mut price, mut profit, mut reqs, mut toks) =
             (vec![], vec![], vec![], vec![], vec![]);
         let (mut errs, mut lat) = (vec![], vec![]);
         let mut it = d.series.iter().peekable();
-        let mut at = range.since() / b * b;
+        let mut at = range.since(now) / b * b;
+        while it.next_if(|x| x.bucket < at).is_some() {}
         while at <= now {
             let zero = Totals::default();
             let tt = match it.peek() {
@@ -720,7 +750,8 @@ impl OverviewPage {
                 values: toks,
             }],
         );
-        let table = |id, title, column, rows: &[Group]| GroupTable {
+        let since_day = day(range.since(d.now));
+        let table = |id, title, column: &'static str, rows: &[Group]| GroupTable {
             all_href: format!(
                 "/admin/usage?group={}&range={}",
                 match column {
@@ -737,7 +768,14 @@ impl OverviewPage {
             images: rows
                 .iter()
                 .any(|g| g.t.image_input != 0 || g.t.image_output != 0),
-            rows: rows.iter().map(GroupView::new).collect(),
+            rows: rows
+                .iter()
+                .map(|g| {
+                    let mut row = GroupView::new(g);
+                    row.href = ledger_href(&column.to_lowercase(), &g.key, &since_day);
+                    row
+                })
+                .collect(),
         };
         OverviewPage {
             quota: vec![],
@@ -763,6 +801,7 @@ impl OverviewPage {
             ],
             unpriced: d.unpriced,
             estimated: d.estimated,
+            since_day,
         }
     }
 }
@@ -1610,5 +1649,48 @@ mod tests {
         assert_eq!(stamp(0).text, "1970-01-01 00:00 UTC");
         assert_eq!(bp_percent(2_500), "25");
         assert_eq!(bp_percent(1_250), "12.5");
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn a_bucket_before_the_range_does_not_blank_the_chart() {
+        let range = Range::Day;
+        let b = range.bucket();
+        let bucket = |at: i64, requests| Bucket {
+            bucket: at,
+            t: Totals {
+                requests,
+                ..Totals::default()
+            },
+        };
+        let now = Utc::now().timestamp() / b * b;
+        let series = [bucket(now - 90_000 / b * b - b, 7), bucket(now, 5)];
+        let page = OverviewPage::build(
+            Base::default(),
+            range,
+            OverviewData {
+                cache_hits: 0,
+                semantic_cache_hits: 0,
+                totals: &Totals::default(),
+                series: &series,
+                by_model: &[],
+                by_provider: &[],
+                by_user: &[],
+                by_team: &[],
+                unpriced: 0,
+                estimated: 0,
+                setup: SetupState::default(),
+                now: Utc::now().timestamp(),
+            },
+        );
+        assert!(
+            page.requests_chart.contains("Requests <b>5</b>"),
+            "{}",
+            page.requests_chart
+        );
     }
 }

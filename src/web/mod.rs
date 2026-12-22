@@ -7,7 +7,7 @@ mod views;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
@@ -128,12 +128,12 @@ pub fn router(st: AppState) -> Router<AppState> {
         .merge(oidc::router())
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(
-            st,
+            st.clone(),
             accounts::authorize,
         ))
         .layer(axum::middleware::from_fn(accounts::read_body))
         .layer(axum::middleware::from_fn(same_origin))
-        .layer(axum::middleware::from_fn(htmx_redirect))
+        .layer(axum::middleware::from_fn_with_state(st, htmx_redirect))
         .layer(axum::middleware::from_fn(context))
 }
 
@@ -320,7 +320,7 @@ pub(crate) fn saved(path: &str, message: &str) -> Response {
 pub(crate) struct Form<T>(pub T);
 
 /// Comma-separated list fields that also arrive as repeated fields.
-pub(crate) const MULTI_FIELDS: &[&str] = &["aliases", "allowed_models", "fallbacks"];
+pub(crate) const MULTI_FIELDS: &[&str] = &["aliases", "allowed_models", "fallbacks", "mcp_allow"];
 
 /// Join the repeated values of [`MULTI_FIELDS`] into the first one, in order.
 pub(crate) fn join_multi(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -395,6 +395,81 @@ where
     }
 }
 
+/// `axum::extract::Query` with a plain-language error page. The dashboard
+/// modules get it through `use super::*`.
+pub(crate) struct Query<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for Query<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &S) -> Result<Self, Self::Rejection> {
+        match axum::extract::Query::<T>::from_request_parts(parts, st).await {
+            Ok(q) => Ok(Query(q.0)),
+            Err(e) => {
+                tracing::warn!(error = %e, "dashboard query rejected");
+                Err(page_error_with(
+                    e.status(),
+                    "This page address is not valid.",
+                    "A value in the address is not correct. Open the page again and set the filters there.",
+                    (parts.uri.path(), "Open the page without these values"),
+                ))
+            }
+        }
+    }
+}
+
+/// A local dashboard address that sign-in may redirect to.
+fn safe_next(next: &str) -> Option<&str> {
+    let rest = next.strip_prefix("/admin")?;
+    let ours = rest.is_empty() || rest.starts_with(['/', '?', '#']);
+    let plain = next.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    let auth = rest.starts_with("/login") || rest.starts_with("/logout");
+    (ours && plain && !auth && !next.contains("//") && next.len() <= 2000).then_some(next)
+}
+
+/// `path` with the list parameters of the same-origin Referer, when that is
+/// the same page, and `#fragment` when it is not empty. For redirects after a
+/// save, so that the Operator returns to the same place in a list.
+// Later handler packages adopt it.
+#[allow(dead_code)]
+pub(crate) fn back_to(headers: &HeaderMap, path: &str, fragment: &str) -> String {
+    let mut out = path.to_owned();
+    if let Some(url) = referer_path(headers)
+        .and_then(|p| reqwest::Url::parse(&format!("http://local{p}")).ok())
+        .filter(|u| u.path() == path)
+    {
+        let mut kept = url.clone();
+        kept.set_query(None);
+        kept.query_pairs_mut()
+            .extend_pairs(url.query_pairs().filter(|(k, _)| {
+                matches!(
+                    k.as_ref(),
+                    "q" | "page"
+                        | "after"
+                        | "before"
+                        | "limit"
+                        | "team"
+                        | "user"
+                        | "range"
+                        | "group"
+                        | "sort"
+                        | "direction"
+                )
+            }));
+        if let Some(query) = kept.query().filter(|q| !q.is_empty()) {
+            out = format!("{out}?{query}");
+        }
+    }
+    if !fragment.is_empty() {
+        out = format!("{out}#{fragment}");
+    }
+    out
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -411,7 +486,23 @@ fn referer_path(h: &HeaderMap) -> Option<String> {
         return None;
     }
     let pq = uri.path_and_query()?.as_str();
-    pq.starts_with("/admin").then(|| pq.to_owned())
+    (pq == "/setup" || pq.starts_with("/admin")).then(|| pq.to_owned())
+}
+
+/// The page frame of an error page. Errors are rendered outside the
+/// authorization layer, so read the account of the session again. This keeps
+/// the role and Simple Mode in the header.
+async fn error_base(st: &AppState, session: Option<String>) -> Base {
+    let mut base = Base::anonymous();
+    if let Some(token) = session
+        && let Ok(Some(account)) = crate::admin::session(&st.db, &token).await
+    {
+        base.owner = account.role == "owner";
+        base.viewer = account.role == "viewer";
+        base.simple = st.settings().mode == "simple";
+        base.logged_in = true;
+    }
+    base
 }
 
 fn render_user_error(
@@ -419,6 +510,7 @@ fn render_user_error(
     err: UserError,
     htmx: bool,
     referer: Option<String>,
+    base: Base,
 ) -> Response {
     if htmx {
         return (
@@ -426,6 +518,8 @@ fn render_user_error(
             [
                 ("hx-retarget", "find .form-error"),
                 ("hx-reswap", "innerHTML"),
+                // An element with hx-select must still get the message.
+                ("hx-reselect", "p"),
             ],
             Html(match &err.field {
                 Some(f) => format!("<p data-field=\"{}\">{}</p>", esc(f), esc(&err.message)),
@@ -434,7 +528,6 @@ fn render_user_error(
         )
             .into_response();
     }
-    let base = Base::anonymous();
     let heading = err.heading.unwrap_or_else(|| {
         match status {
             StatusCode::NOT_FOUND => "Page not found",
@@ -468,7 +561,16 @@ fn render_user_error(
 ///   instead, so that the browser navigates (cookies are kept);
 /// - a [`UserError`] becomes a fragment for the form's `.form-error` slot
 ///   (htmx) or the full error page (plain).
-async fn htmx_redirect(req: Request, next: Next) -> Response {
+async fn htmx_redirect(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let session = session_cookie(req.headers());
+    let get = req.method() == axum::http::Method::GET;
+    // A page load, not a script or API client.
+    let navigation = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    let requested = req.uri().path_and_query().map(|pq| pq.as_str().to_owned());
     let htmx = req.headers().contains_key("hx-request");
     let referer = referer_path(req.headers());
     // The page that sent the htmx request, without its #fragment.
@@ -480,8 +582,34 @@ async fn htmx_redirect(req: Request, next: Next) -> Response {
         .and_then(|u| u.path_and_query().map(|pq| pq.as_str().to_owned()))
         .or_else(|| referer.clone());
     let mut resp = next.run(req).await;
+    // Sign-in returns to the page that needed it. An htmx request asks for a
+    // fragment, so keep the page that sent it.
+    let from = if htmx {
+        current.as_deref()
+    } else {
+        requested.as_deref().filter(|_| navigation)
+    };
+    if get
+        && resp.status().is_redirection()
+        && resp
+            .headers()
+            .get(header::LOCATION)
+            .is_some_and(|v| v == "/admin/login")
+        && let Some(to) = from.and_then(safe_next).filter(|to| *to != "/admin")
+        && let Ok(location) = HeaderValue::from_str(&crate::pagination::link(
+            "/admin/login",
+            &[("next", Some(to.into()))],
+        ))
+    {
+        resp.headers_mut().insert(header::LOCATION, location);
+    }
     if let Some(err) = resp.extensions_mut().remove::<UserError>() {
-        let mut out = render_user_error(resp.status(), err, htmx, referer);
+        let base = if htmx {
+            Base::anonymous()
+        } else {
+            error_base(&st, session).await
+        };
+        let mut out = render_user_error(resp.status(), err, htmx, referer, base);
         out.headers_mut().extend(std::mem::take(resp.headers_mut()));
         return out;
     }
@@ -626,12 +754,20 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-async fn login_page(State(st): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct LoginQ {
+    #[serde(default)]
+    next: String,
+}
+
+async fn login_page(State(st): State<AppState>, Query(q): Query<LoginQ>) -> Response {
     if !tryr!(crate::admin::configured(&st.db).await) {
         return Redirect::to("/setup").into_response();
     }
     render(LoginPage {
         base: Base::anonymous(),
+        username: "admin".into(),
+        next: safe_next(&q.next).unwrap_or_default().into(),
         error: None,
         sso: tryr!(oidc::label(&st).await),
     })
@@ -642,6 +778,8 @@ struct LoginForm {
     #[serde(default)]
     username: String,
     password: String,
+    #[serde(default)]
+    next: String,
 }
 
 async fn login(
@@ -700,6 +838,8 @@ async fn login(
     if !crate::settings::verify_password(&f.password, hash) || !local {
         let mut r = render(LoginPage {
             base: Base::anonymous(),
+            username: username.into(),
+            next: safe_next(&f.next).unwrap_or_default().into(),
             error: Some("Incorrect username or password. Try again.".into()),
             sso: tryr!(oidc::label(&st).await),
         });
@@ -708,7 +848,11 @@ async fn login(
     }
     let account = account.expect("verified account");
     let cookie = tryr!(start_session(&st, &account).await);
-    let mut response = ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
+    let mut response = (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(safe_next(&f.next).unwrap_or("/admin")),
+    )
+        .into_response();
     response.extensions_mut().insert(account);
     response
 }
@@ -903,7 +1047,8 @@ struct RangeQ {
 
 async fn overview(_: Admin, State(st): State<AppState>, Query(q): Query<RangeQ>) -> Response {
     let range = Range::parse(q.range.as_deref());
-    let since = range.since();
+    let now = db::now_s();
+    let since = range.since(now);
     let totals = tryr!(db::totals_since(&st.db, since).await);
     let series = tryr!(db::series(&st.db, since, range.bucket()).await);
     let by_model = tryr!(db::by_model(&st.db, since).await);
@@ -959,6 +1104,7 @@ async fn overview(_: Admin, State(st): State<AppState>, Query(q): Query<RangeQ>)
             unpriced,
             estimated,
             setup,
+            now,
         },
     );
     let (attempts, retried): (i64, i64) = tryr!(
@@ -1013,8 +1159,16 @@ struct UsagePage {
     limit: i64,
     model: String,
     sort_options: Vec<(&'static str, &'static str)>,
-    headers: Vec<(&'static str, String)>,
-    money_headers: Vec<(&'static str, String)>,
+    headers: Vec<UsageHeader>,
+}
+
+/// One sortable column of the Usage table.
+struct UsageHeader {
+    label: &'static str,
+    href: String,
+    numeric: bool,
+    /// The `aria-sort` value of the sorted column, else empty.
+    order: &'static str,
 }
 
 async fn usage(
@@ -1052,10 +1206,11 @@ async fn usage(
         .iter()
         .find_map(|(_, column)| (*column == requested_sort).then_some(*column))
         .unwrap_or("requests");
+    let since = Range::parse(Some(range)).since(db::now_s());
     let mut rows = tryr!(
         db::usage_page(
             &st.db,
-            Range::parse(Some(range)).since(),
+            since,
             group,
             sort,
             q.direction.as_deref() == Some("asc"),
@@ -1066,15 +1221,20 @@ async fn usage(
     );
     let pager = Pager::offset(&uri.to_string(), &q.page, rows.len());
     rows.truncate(q.page.limit() as usize);
-    let header = |(label, column): (&'static str, &str)| {
-        let direction = if sort == column && q.direction.as_deref() != Some("asc") {
-            "asc"
-        } else {
-            "desc"
+    let ascending = q.direction.as_deref() == Some("asc");
+    let header = |&(label, column): &(&'static str, &str)| {
+        // Names start A to Z, numbers start with the largest.
+        let numeric = column != "key";
+        let sorted = sort == column;
+        let direction = match (sorted, ascending) {
+            (true, true) => "desc",
+            (true, false) => "asc",
+            (false, _) if numeric => "desc",
+            (false, _) => "asc",
         };
-        (
+        UsageHeader {
             label,
-            crate::pagination::link(
+            href: crate::pagination::link(
                 &uri.to_string(),
                 &[
                     ("page", None),
@@ -1082,12 +1242,31 @@ async fn usage(
                     ("direction", Some(direction.into())),
                 ],
             ),
-        )
+            numeric,
+            order: match (sorted, ascending) {
+                (false, _) => "",
+                (true, true) => "ascending",
+                (true, false) => "descending",
+            },
+        }
     };
+    let headers = columns.iter().map(header).collect();
+    let group_name = match group {
+        "user" | "team" | "provider" => group,
+        _ => "model",
+    };
+    let from = day(since);
     render(UsagePage {
         base,
         pager,
-        rows: rows.iter().map(GroupView::new).collect(),
+        rows: rows
+            .iter()
+            .map(|g| {
+                let mut row = GroupView::new(g);
+                row.href = ledger_href(group_name, &g.key, &from);
+                row
+            })
+            .collect(),
         group: group.into(),
         range: range.into(),
         sort: sort.into(),
@@ -1098,8 +1277,7 @@ async fn usage(
         },
         limit: q.page.limit(),
         model: model.unwrap_or_default(),
-        headers: columns.iter().take(6).copied().map(header).collect(),
-        money_headers: columns.iter().skip(6).copied().map(header).collect(),
+        headers,
         sort_options: columns,
     })
 }
@@ -1182,10 +1360,14 @@ async fn search_models(
         provider,
         state: st.clone(),
     };
-    let hits = st
+    let mut hits = st
         .model_sources
         .search(&ctx, &text, limit, only.as_deref())
         .await;
+    if st.settings().mode == "simple" {
+        // Simple Mode shows no money.
+        hits.iter_mut().for_each(|h| h.price = None);
+    }
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -2758,4 +2940,63 @@ async fn reprice(_: Admin, State(st): State<AppState>) -> Response {
         n => format!("Priced {n} entries."),
     };
     saved("/admin/ledger?filter=unpriced", &message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_next_accepts_only_local_dashboard_addresses() {
+        for good in [
+            "/admin",
+            "/admin/ledger?provider=a&status=200",
+            "/admin?range=7d",
+        ] {
+            assert_eq!(safe_next(good), Some(good));
+        }
+        for bad in [
+            "",
+            "admin",
+            "https://evil.example/admin",
+            "//evil.example/admin",
+            "/admin//evil.example",
+            "/admin\\evil.example",
+            "/\\evil.example",
+            "/administrator",
+            "/elsewhere",
+            "/admin/x\r\ny",
+            "/admin/login",
+            "/admin/logout",
+        ] {
+            assert_eq!(safe_next(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn back_to_keeps_the_list_parameters_of_the_same_page() {
+        let headers = |referer: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, "host:1".parse().unwrap());
+            h.insert(header::REFERER, referer.parse().unwrap());
+            h
+        };
+        let h = headers("http://host:1/admin/users?q=a+b&page=2&evil=1&team=3#old");
+        assert_eq!(
+            back_to(&h, "/admin/users", "user-7"),
+            "/admin/users?q=a+b&page=2&team=3#user-7"
+        );
+        assert_eq!(
+            back_to(&h, "/admin/users", ""),
+            "/admin/users?q=a+b&page=2&team=3"
+        );
+        // Another page or another origin gives no query.
+        assert_eq!(back_to(&h, "/admin/keys", "k"), "/admin/keys#k");
+        let h = headers("http://other/admin/users?page=2");
+        assert_eq!(back_to(&h, "/admin/users", ""), "/admin/users");
+        assert_eq!(
+            back_to(&HeaderMap::new(), "/admin/users", ""),
+            "/admin/users"
+        );
+    }
 }

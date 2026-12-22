@@ -62,10 +62,13 @@ fn format_label(kind: &str) -> &'static str {
 }
 
 fn strategy_label(s: &str) -> &'static str {
-    match s {
-        "round_robin" => "Round robin",
-        "weighted" => "Weighted",
-        _ => "Priority",
+    use crate::config::Strategy;
+    match serde_json::from_value(Value::String(s.to_owned())).unwrap_or_default() {
+        Strategy::Priority => "Priority",
+        Strategy::RoundRobin => "Round robin",
+        Strategy::Weighted => "Weighted",
+        Strategy::Quota => "Quota",
+        Strategy::Adaptive => "Adaptive",
     }
 }
 

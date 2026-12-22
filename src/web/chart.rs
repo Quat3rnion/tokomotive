@@ -100,12 +100,11 @@ fn axis_label(v: f64, step: f64, unit: Unit) -> String {
     match unit {
         Unit::Count => compact(v),
         Unit::Money => {
+            // Enough decimals to tell the ticks apart, up to micro-dollars.
             let decimals = if step >= 1.0 {
                 0
-            } else if step >= 0.01 {
-                2
             } else {
-                4
+                ((-step.log10() - 1e-9).ceil() as usize).clamp(2, 6)
             };
             let sign = if v < 0.0 { "-" } else { "" };
             format!("{sign}${:.*}", decimals, v.abs())
@@ -191,8 +190,23 @@ pub fn line(c: &Chart, labels: &[String], axis: &[String], series: &[Series]) ->
                 .copied()
                 .enumerate()
                 .fold((0, f64::MIN), |a, (i, v)| if v > a.1 { (i, v) } else { a });
-            if peak <= 0.0 {
+            if s.values.iter().all(|v| *v == 0.0) {
                 format!("{}: none", s.name)
+            } else if peak <= 0.0 {
+                // Only losses: the lowest value says more than the peak.
+                let (low_i, low) = s
+                    .values
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .fold((0, f64::MAX), |a, (i, v)| if v < a.1 { (i, v) } else { a });
+                format!(
+                    "{}: total {}, lowest {} at {}",
+                    s.name,
+                    value_text(total, c.unit),
+                    value_text(low, c.unit),
+                    labels[low_i]
+                )
             } else {
                 format!(
                     "{}: total {}, peak {} at {}",
@@ -324,6 +338,52 @@ mod tests {
         assert_eq!(axis_label(0.5, 0.5, Unit::Money), "$0.50");
         assert_eq!(compact(152_330.0), "152.3k");
         assert_eq!(compact(2_000_000.0), "2M");
+    }
+
+    fn money_chart(values: Vec<f64>) -> String {
+        let labels: Vec<String> = (0..values.len()).map(|i| format!("t{i}")).collect();
+        line(
+            &Chart {
+                id: "c",
+                title: "Profit".into(),
+                range: "the last 24 hours",
+                unit: Unit::Money,
+            },
+            &labels,
+            &labels,
+            &[Series {
+                name: "Profit",
+                class: "s1",
+                dash: "",
+                values,
+            }],
+        )
+    }
+
+    #[test]
+    fn a_loss_is_not_summarised_as_none() {
+        let html = money_chart(vec![-1.0, -3.0]);
+        assert!(
+            html.contains("Profit: total -$4.00, lowest -$3.00 at t1."),
+            "{html}"
+        );
+        assert!(money_chart(vec![0.0, 0.0]).contains("Profit: none."));
+    }
+
+    #[test]
+    fn tiny_money_ticks_are_distinct() {
+        let html = money_chart(vec![0.0, 0.000_012]);
+        let labels: Vec<&str> = html
+            .split("class=\"ytick\"")
+            .skip(1)
+            .map(|s| s.split(['>', '<']).nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            ["$0.000000", "$0.000005", "$0.000010", "$0.000015"],
+            "{html}"
+        );
+        assert_eq!(axis_label(0.004, 0.002, Unit::Money), "$0.004");
     }
 
     #[test]

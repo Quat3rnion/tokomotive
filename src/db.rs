@@ -879,13 +879,24 @@ const TOTALS_COLS: &str = "IFNULL(SUM(requests),0) AS requests, IFNULL(SUM(error
     IFNULL(SUM(image_input),0) AS image_input, IFNULL(SUM(image_output),0) AS image_output,
     IFNULL(SUM(service_units),0) AS service_units";
 
+/// The hourly rollup from `?1` (Unix seconds) on. A rollup row holds a whole
+/// hour, so the part of the first hour after `?1` comes from the Ledger.
+const HOURS_SINCE: &str = "(
+    SELECT hour, requests, errors, input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros,
+           price_micros, latency_ms_sum, ttft_ms_sum, ttft_count, image_input, image_output, service_units
+      FROM rollup_hourly WHERE hour >= ((?1 + 3599) / 3600) * 3600
+    UNION ALL
+    SELECT (?1 / 3600) * 3600, 1, status >= 400, input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros,
+           price_micros, latency_ms, IFNULL(ttft_ms, 0), ttft_ms IS NOT NULL, image_input, image_output, service_units
+      FROM ledger WHERE ts_ms >= ?1 * 1000 AND ts_ms < ((?1 + 3599) / 3600) * 3600000)";
+
 pub async fn totals_since(db: &Db, since_s: i64) -> Result<Totals> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {TOTALS_COLS} FROM rollup_hourly WHERE hour >= ?"
-    ))
-    .bind(since_s)
-    .fetch_one(db)
-    .await?)
+    Ok(
+        sqlx::query_as(&format!("SELECT {TOTALS_COLS} FROM {HOURS_SINCE}"))
+            .bind(since_s)
+            .fetch_one(db)
+            .await?,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -898,10 +909,10 @@ pub struct Bucket {
 /// Totals per bucket (bucket size in seconds, a multiple of 3600).
 pub async fn series(db: &Db, since_s: i64, bucket_s: i64) -> Result<Vec<Bucket>> {
     Ok(sqlx::query_as(&format!(
-         "SELECT (hour / ?1) * ?1 AS bucket, {TOTALS_COLS} FROM rollup_hourly WHERE hour >= ?2 GROUP BY bucket ORDER BY bucket LIMIT 200"
+         "SELECT (hour / ?2) * ?2 AS bucket, {TOTALS_COLS} FROM {HOURS_SINCE} GROUP BY bucket ORDER BY bucket LIMIT 200"
     ))
-    .bind(bucket_s)
     .bind(since_s)
+    .bind(bucket_s)
     .fetch_all(db)
     .await?)
 }
@@ -930,7 +941,7 @@ pub async fn by_user(db: &Db, since_s: i64) -> Result<Vec<Group>> {
 }
 
 pub async fn by_team(db: &Db, since_s: i64) -> Result<Vec<Group>> {
-    grouped_ledger(db, since_s, "IFNULL(t.name, '(no team)')", "u.team_id").await
+    grouped_ledger(db, since_s, "IFNULL(t.name, '(no team)')", "l.team_id").await
 }
 
 pub async fn by_provider(db: &Db, since_s: i64) -> Result<Vec<Group>> {
@@ -954,7 +965,7 @@ pub async fn usage_page(
 ) -> Result<Vec<Group>> {
     let (key, group) = match group {
         "user" => ("u.name", "u.id"),
-        "team" => ("IFNULL(t.name, '(no team)')", "u.team_id"),
+        "team" => ("IFNULL(t.name, '(no team)')", "l.team_id"),
         "provider" => ("l.provider", "l.provider"),
         _ => (
             "COALESCE(m.name, l.model, l.requested_model, '')",
@@ -965,7 +976,8 @@ pub async fn usage_page(
         "key" | "errors" | "input" | "output" | "cost_micros" | "price_micros" | "attempts"
         | "retried" => sort,
         "latency" => "(latency_ms_sum * 1.0 / requests)",
-        "profit" => "(price_micros - cost_micros)",
+        // Aggregates: a bare column name here is one row of the group.
+        "profit" => "(SUM(l.price_micros) - SUM(l.cost_micros))",
         _ => "requests",
     };
     grouped_page(
@@ -1002,12 +1014,13 @@ async fn grouped_page(
             SUM(l.cost_micros) AS cost_micros, SUM(l.price_micros) AS price_micros,
             SUM(l.latency_ms) AS latency_ms_sum, IFNULL(SUM(l.ttft_ms),0) AS ttft_ms_sum,
             COUNT(l.ttft_ms) AS ttft_count, SUM(l.attempts) AS attempts, SUM(l.attempts > 1) AS retried
-         FROM ledger l INDEXED BY ledger_ts JOIN users u ON u.id = l.user_id LEFT JOIN teams t ON t.id = u.team_id
+         FROM ledger l INDEXED BY ledger_ts JOIN users u ON u.id = l.user_id LEFT JOIN teams t ON t.id = l.team_id
          LEFT JOIN models m ON m.id = l.model_id
-           WHERE l.ts_ms >= ? * 1000 AND (? IS NULL OR l.model = ? OR l.requested_model = ?)
+           WHERE l.ts_ms >= ? * 1000 AND (? IS NULL OR l.model = ? OR l.requested_model = ? OR m.name = ?)
            GROUP BY {group} ORDER BY {sort} {direction}, key ASC, {group} ASC LIMIT ? OFFSET ?"
     ))
     .bind(since_s)
+    .bind(model)
     .bind(model)
     .bind(model)
     .bind(model)
@@ -1260,7 +1273,9 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
             .push_bind(v.clone())
             .push(" OR l.requested_model = ")
             .push_bind(v.clone())
-            .push(")");
+            .push(" OR l.model_id IN (SELECT id FROM models WHERE name = ")
+            .push_bind(v.clone())
+            .push("))");
     }
     if let Some(v) = q.from_ms {
         b.push(" AND l.ts_ms >= ").push_bind(v);
