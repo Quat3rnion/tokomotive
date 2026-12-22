@@ -274,7 +274,7 @@ async fn verified_presets_win_and_model_output_limit_is_not_capped() {
             .base_url,
         "https://api.openai.com"
     );
-    sqlx::query("INSERT INTO providers(name,kind,base_url,keys_json,preset) VALUES('p','\"openai\"','https://example.org/v1','[]','openai')").execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO providers(name,kind,base_url,keys_json,preset) VALUES('p','\"openai\"','https://api.openai.com/v1','[]','openai')").execute(&db).await.unwrap();
     let id = db::create_model(&db, "m", "p", &[]).await.unwrap();
     assert_eq!(
         models_dev::reservation_output(&db, Some(id), 100)
@@ -290,6 +290,60 @@ async fn verified_presets_win_and_model_output_limit_is_not_capped() {
     );
 }
 
+/// A preset on the URL of another server is only a wire format. It must not
+/// give the Provider the models.dev identity of the preset's upstream.
+#[tokio::test]
+async fn preset_identity_needs_the_presets_own_base_url() {
+    let db = db::connect("sqlite::memory:").await.unwrap();
+    let model = json!({"m":{"id":"m","name":"M"}});
+    let data = json!({
+        "openai":{"id":"openai","name":"OpenAI","models":model},
+        "azure":{"id":"azure","name":"Azure","models":model},
+        "listed":{"id":"listed","name":"Listed","api":"https://listed.example/v1","models":model},
+        "bare":{"id":"bare","name":"Bare","models":model}
+    });
+    models_dev::import(&db, &serde_json::to_vec(&data).unwrap(), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO providers(name,kind,base_url,keys_json) VALUES('p','\"openai\"','','[]')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = db::create_model(&db, "m", "p", &[]).await.unwrap();
+    for (preset, base, expected) in [
+        // A self-hosted server that was added with the OpenAI preset.
+        ("openai", "http://192.168.1.20:8731", None),
+        ("openai", "https://api.openai.com", Some("openai")),
+        ("openai", "https://api.openai.com/v1/", Some("openai")),
+        ("listed", "http://192.168.1.20:8731", None),
+        ("listed", "https://listed.example/v1/", Some("listed")),
+        // The URL of another models.dev Provider identifies that Provider.
+        ("openai", "https://listed.example/v1", Some("listed")),
+        // The preset URL has a placeholder, so each Provider has its own URL.
+        (
+            "azure",
+            "https://acme.openai.azure.com/openai/v1",
+            Some("azure"),
+        ),
+        // No URL is known for this preset. The preset is the only evidence.
+        ("bare", "http://192.168.1.20:8731", Some("bare")),
+    ] {
+        sqlx::query("UPDATE providers SET preset=?,base_url=?")
+            .bind(preset)
+            .bind(base)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            models_dev::mapped(&db, id).await.unwrap(),
+            expected.map(|p| (p.to_owned(), "m".to_owned())),
+            "preset {preset} on {base}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mapping_uses_overrides_then_preset_then_api_and_model_precedence() {
     let db = db::connect("sqlite::memory:").await.unwrap();
@@ -300,12 +354,13 @@ async fn mapping_uses_overrides_then_preset_then_api_and_model_precedence() {
             "canonical":{"id":"canonical","name":"Canonical","canonical_model_id":"m-long-2026"},
             "m-long-2026":{"id":"m-long-2026","name":"Exact"}
         }},
-        "b":{"id":"b","name":"B","api":"https://b.example","models":{"m":{"id":"m","name":"B Model"}}}
+        // B is on the host of A, so the preset of A still applies on the URL of B.
+        "b":{"id":"b","name":"B","api":"https://a.example/b","models":{"m":{"id":"m","name":"B Model"}}}
     });
     models_dev::import(&db, &serde_json::to_vec(&data).unwrap(), None)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO providers(name,kind,base_url,keys_json,preset) VALUES('p','\"openai\"','https://b.example/v1/','[]','a')").execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO providers(name,kind,base_url,keys_json,preset) VALUES('p','\"openai\"','https://a.example/b/v1/','[]','a')").execute(&db).await.unwrap();
     let id = db::create_model(&db, "m-long-2026", "p", &[])
         .await
         .unwrap();

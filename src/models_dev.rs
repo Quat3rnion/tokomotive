@@ -412,11 +412,51 @@ pub async fn provider_for(db: &Db, provider: &str) -> Result<Option<String>> {
     infer_provider(&mut conn, row.get("preset"), row.get("base_url")).await
 }
 
+/// The host and port of an API URL. `None` for a URL without a host or with
+/// a placeholder such as `<resource>`.
+fn api_host(url: &str) -> Option<String> {
+    if url.contains('<') {
+        return None;
+    }
+    let url = reqwest::Url::parse(url).ok()?;
+    Some(format!(
+        "{}:{}",
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default()?
+    ))
+}
+
 async fn infer_provider(
     conn: &mut SqliteConnection,
     preset: Option<String>,
     base: Option<String>,
 ) -> Result<Option<String>> {
+    // A stored preset identifies the upstream only while the Provider is on
+    // a host of that preset. On a different host the preset is only a wire
+    // format: a self-hosted or compatible server must not get the model IDs,
+    // limits and prices of the preset's upstream. A preset without a known
+    // host cannot be checked and keeps its identity.
+    let preset = match preset {
+        Some(name) => {
+            let api: Option<String> =
+                sqlx::query_scalar("SELECT api FROM models_dev_providers WHERE id=?")
+                    .bind(&name)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let hosts: Vec<String> = crate::presets::find(&name)
+                .map(|p| p.base_url)
+                .into_iter()
+                .chain(api.as_deref())
+                .filter_map(api_host)
+                .collect();
+            let own = base
+                .as_deref()
+                .and_then(api_host)
+                .is_none_or(|host| hosts.is_empty() || hosts.contains(&host));
+            own.then_some(name)
+        }
+        None => None,
+    };
     // Providers created before presets were persisted (including seed files)
     // can still use a verified preset's identity. Some upstream entries, such
     // as Anthropic, deliberately have no API URL in models.dev.

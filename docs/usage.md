@@ -434,7 +434,13 @@ connection. Daily sync uses `https://models.dev/api.json` by default. In
 
 Each Model matches a models.dev Provider from its Provider preset or API URL.
 API URLs can differ by a trailing slash or `/v1`. Existing Providers also match
-a hand-verified preset by its API URL. The Model matches by exact ID,
+a hand-verified preset by its API URL. A preset applies only while the Provider
+base URL is on a host of that preset. A Provider that uses a preset on a
+different host, such as a self-hosted server with the OpenAI preset, gets no
+models.dev model IDs, limits or prices from the preset. To use models.dev data
+for such a Provider, set the **models.dev Provider override** on the Model. A
+preset with a placeholder in its URL, such as Azure, applies on each host.
+The Model matches by exact ID,
 then `canonical_model_id`, then the longest `<id>-` prefix, as in catalog lookup.
 The Model page shows the matched limits, capabilities, dates, status and Provider
 documentation. It shows **Not in models.dev** when there is no match. Use the

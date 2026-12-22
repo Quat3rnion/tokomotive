@@ -170,7 +170,9 @@ async fn connected_models_dev_names_use_configured_provider_and_merge_live_metad
     let a = app().await;
     let (base, _) = upstream(vec!["gpt-4o".into()], Duration::ZERO).await;
     a.provider("work", &base, "api_key").await;
-    sqlx::query("UPDATE providers SET preset='openai' WHERE name='work'")
+    // The models.dev identity comes from the API URL of this Provider.
+    sqlx::query("UPDATE models_dev_providers SET api=? WHERE id='openai'")
+        .bind(&base)
         .execute(&a.st.db)
         .await
         .unwrap();
@@ -204,7 +206,9 @@ async fn models_dev_ranks_before_applying_the_source_limit() {
     let a = app().await;
     let (base, _) = upstream(vec![], Duration::ZERO).await;
     a.provider("work", &base, "api_key").await;
-    sqlx::query("UPDATE providers SET preset='openai' WHERE name='work'")
+    // The models.dev identity comes from the API URL of this Provider.
+    sqlx::query("UPDATE models_dev_providers SET api=? WHERE id='openai'")
+        .bind(&base)
         .execute(&a.st.db)
         .await
         .unwrap();
