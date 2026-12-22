@@ -13,9 +13,10 @@
 </ul></nav>
 {% for ed in forms %}{% if ed.id.is_some() || !base.viewer %}
 <section class="panel stack guard-set" id="set-{{ ed.key }}" aria-labelledby="set-{{ ed.key }}-h">
-{% if ed.id.is_some() %}<h2 id="set-{{ ed.key }}-h">{{ ed.title }}</h2>{% else %}<h2 id="set-{{ ed.key }}-h">Add a rule set</h2>{% endif %}
+{% if ed.id.is_some() %}<h2 id="set-{{ ed.key }}-h">{{ ed.title }}{% if !ed.enabled %} <span class="tag">Disabled</span>{% endif %}</h2>{% else %}<h2 id="set-{{ ed.key }}-h">Add a rule set</h2>{% endif %}
 {%- if base.viewer %}
 <dl class="kv">
+<div><dt>Enabled</dt><dd>{% if ed.enabled %}Yes{% else %}No{% endif %}</dd></div>
 <div><dt>Text limit</dt><dd>{{ ed.max_text_bytes }} bytes</dd></div>
 <div><dt>External moderation host</dt><dd>{% if ed.hook_url.is_empty() %}None{% else %}{{ ed.hook_origin() }}{% endif %}</dd></div>
 <div><dt>Block if the external hook fails</dt><dd>{% if ed.fail_closed %}Yes{% else %}No{% endif %}</dd></div>
@@ -36,6 +37,7 @@
 <div class="fields">
 <div class="field"><label for="g{{ ed.key }}-name">Rule set name</label><input id="g{{ ed.key }}-name" name="name" value="{{ ed.name }}" required maxlength="100" autocomplete="off"{% if ed.bad == "name" %} aria-invalid="true" autofocus aria-describedby="g{{ ed.key }}-err"{% endif %}></div>
 </div>
+<input type="hidden" name="enabled" value="off"><label class="check"><input type="checkbox" name="enabled" value="on"{% if ed.enabled %} checked{% endif %}>Enabled</label>
 <h3 id="g{{ ed.key }}-rules-h">Rules</h3>
 <p class="hint rules-hint">The rules run in this order. Each rule has a kind: a built-in Detector, a Regex pattern or a list of Keywords.</p>
 <div class="quick" role="group" aria-label="Quick start" data-js hidden><span class="muted">Quick start:</span>

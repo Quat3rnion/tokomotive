@@ -35,6 +35,7 @@ struct Set {
     hook_url: String,
     fail_closed: bool,
     max_text_bytes: i64,
+    enabled: bool,
 }
 impl Set {
     fn config(&self) -> anyhow::Result<RuleSet> {
@@ -188,6 +189,10 @@ pub(super) struct Editor {
     max_text_bytes: String,
     hook_url: String,
     fail_closed: bool,
+    enabled: bool,
+    /// The posted value. `None` when the form has no such field: a new set is
+    /// then enabled and a saved set keeps its value.
+    posted_enabled: Option<bool>,
     rows: Vec<Row>,
     /// The saved rules as JSON, for export. Empty for the add form.
     json: String,
@@ -212,6 +217,8 @@ impl Editor {
                 .to_string(),
             hook_url: String::new(),
             fail_closed: false,
+            enabled: true,
+            posted_enabled: None,
             rows: (0..=EMPTY_ROWS).map(|i| Row::blank(i, i > 0)).collect(),
             json: String::new(),
             import: String::new(),
@@ -238,6 +245,8 @@ impl Editor {
             max_text_bytes: set.max_text_bytes.to_string(),
             hook_url: set.hook_url.clone(),
             fail_closed: set.fail_closed,
+            enabled: set.enabled,
+            posted_enabled: None,
             rows,
             json: serde_json::to_string_pretty(&rules).unwrap_or_else(|_| set.rules.clone()),
             import: String::new(),
@@ -281,6 +290,11 @@ impl Editor {
                 "max_text_bytes" => ed.max_text_bytes = v,
                 "hook_url" => ed.hook_url = v,
                 "fail_closed" => ed.fail_closed = true,
+                // A hidden "off" comes before the checkbox: the last one wins.
+                "enabled" => {
+                    ed.enabled = v != "off";
+                    ed.posted_enabled = Some(ed.enabled);
+                }
                 "rules" => ed.import = v,
                 _ => {
                     let Some((key, field)) = rule_key(&k) else {
@@ -637,6 +651,7 @@ async fn render_page(st: &AppState, draft: Option<Editor>) -> Response {
             Some(id) => {
                 if let Some(ed) = sets.iter_mut().find(|e| e.id == Some(id)) {
                     draft.title = std::mem::take(&mut ed.title);
+                    draft.enabled = draft.posted_enabled.unwrap_or(ed.enabled);
                     draft.json = std::mem::take(&mut ed.json);
                     draft.attached = std::mem::take(&mut ed.attached);
                     *ed = draft;
@@ -716,24 +731,26 @@ async fn save(
     let _guard = st.settings_write.lock().await;
     let mut tx = tryr!(db::begin_write(&st.db, "guardrail_set").await);
     let result = if let Some(id) = ed.id {
-        let old: Option<(String, i64)> = tryr!(
-            sqlx::query_as("SELECT name,json_array_length(rules) FROM guardrail_sets WHERE id=?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
+        let old: Option<(String, i64, bool)> = tryr!(
+            sqlx::query_as(
+                "SELECT name,json_array_length(rules),enabled FROM guardrail_sets WHERE id=?"
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
         );
-        let Some((old_name, old_rules)) = old else {
+        let Some((old_name, old_rules, was_enabled)) = old else {
             return form_error(STALE);
         };
         if ed.expect.as_ref().is_some_and(|e| *e != old_name) {
             return form_error(STALE);
         }
-        let result = sqlx::query("UPDATE guardrail_sets SET name=?,rules=?,hook_url=?,fail_closed=?,max_text_bytes=? WHERE id=?").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(id).execute(&mut *tx).await;
-        // Only more rules can break the combined limit.
-        if result.is_ok()
-            && set.rules.len() as i64 > old_rules
-            && tryr!(over_rule_limit(&mut tx, id).await)
-        {
+        let result = sqlx::query("UPDATE guardrail_sets SET name=?,rules=?,hook_url=?,fail_closed=?,max_text_bytes=?,enabled=? WHERE id=?").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(ed.posted_enabled.unwrap_or(was_enabled)).bind(id).execute(&mut *tx).await;
+        // Only more rules, or a set that is enabled again, can break the
+        // combined limit.
+        let grows =
+            set.rules.len() as i64 > old_rules || (!was_enabled && ed.posted_enabled == Some(true));
+        if result.is_ok() && grows && tryr!(over_rule_limit(&mut tx, id).await) {
             return reject(&st, htmx, ed, Problem::top("", OVER_LIMIT)).await;
         }
         result
@@ -746,7 +763,7 @@ async fn save(
         if count >= 64 {
             return form_error("Delete a rule set before you add another. The limit is 64.");
         }
-        sqlx::query("INSERT INTO guardrail_sets(name,rules,hook_url,fail_closed,max_text_bytes) VALUES(?,?,?,?,?)").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).execute(&mut *tx).await
+        sqlx::query("INSERT INTO guardrail_sets(name,rules,hook_url,fail_closed,max_text_bytes,enabled) VALUES(?,?,?,?,?,?)").bind(name).bind(rules).bind(&set.hook_url).bind(set.fail_closed).bind(set.max_text_bytes as i64).bind(ed.posted_enabled.unwrap_or(true)).execute(&mut *tx).await
     };
     if let Err(e) = result {
         let e = e.into();
@@ -792,7 +809,9 @@ type AttachmentRow = (i64, Option<String>, Option<i64>, Option<i64>);
 async fn over_rule_limit(c: &mut sqlx::SqliteConnection, set_id: i64) -> anyhow::Result<bool> {
     use std::collections::{HashMap, HashSet};
     let sizes: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT id,json_array_length(rules) FROM guardrail_sets ORDER BY id")
+        sqlx::query_as(
+            "SELECT id,CASE WHEN enabled THEN json_array_length(rules) ELSE 0 END FROM guardrail_sets ORDER BY id",
+        )
             .fetch_all(&mut *c)
             .await?;
     // One bit per rule set: there are at most 64.

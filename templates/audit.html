@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Audit log - Tokomotive{% endblock %}
+{% block nav_audit %}aria-current="page"{% endblock %}
 {% block content %}
 <h1>Audit log</h1>
 <p>Times are UTC. Secret values and URLs are not recorded. Interrupted operations show an unknown outcome.</p>
@@ -9,18 +10,20 @@
 <div class="field"><label for="au-target">Target type or ID</label><input id="au-target" name="target" value="{{ q.target }}" autocomplete="off" spellcheck="false"></div>
 <div class="field"><label for="au-since">From (UTC)</label><input id="au-since" type="datetime-local" name="since" value="{{ q.since }}"></div>
 <div class="field"><label for="au-until">Until (UTC)</label><input id="au-until" type="datetime-local" name="until" value="{{ q.until }}"></div>
-<div class="field narrow-field"><label for="au-limit">Page size</label><input id="au-limit" type="number" name="limit" min="1" max="200" value="{{ q.page.limit() }}" inputmode="numeric"></div>
+<div class="field narrow-field"><label for="au-limit">Page size</label><input id="au-limit" type="number" name="limit" min="1" max="200" value="{{ limit }}" inputmode="numeric"></div>
 <button>Filter</button>
+{% if filtered %}<a href="/admin/audit">Clear filters</a>{% endif %}
 </form>
+<nav class="toc" aria-label="Quick ranges"><ul>{% for (label, href) in ranges %}<li><a href="{{ href }}">{{ label }}</a></li>{% endfor %}</ul></nav>
 <div class="panel scroll" role="region" aria-label="Audit entries" tabindex="0">
 <table class="audit-table">
 <caption>Dashboard changes. Expand Before and after for public fields.</caption>
 <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Account</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Result</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr class="audit-entry"><td>{{ row.stamp() }}</td><td>{{ row.account }}</td><td>{{ row.action }}</td><td>{{ row.target_type }} / {{ row.target_id }}</td><td>{{ row.result() }}</td></tr>
-<tr class="audit-diff"><td colspan="5"><details><summary>Before and after<span class="vh"> for entry {{ row.id }}</span></summary><p>{{ row.summary }}</p><h3>Before</h3><pre class="code">{{ row.before_json }}</pre><h3>After</h3><pre class="code">{{ row.after_json }}</pre></details></td></tr>
-{% else %}<tr><td colspan="5" class="empty">No audit entries match these filters.</td></tr>{% endfor %}
+<tr class="audit-entry"><td>{{ row.stamp() }}</td><td><a href="{{ row.account_link() }}">{{ row.account }}</a></td><td>{{ row.action }}</td><td><a href="{{ row.target_link() }}">{{ row.target_type }} / {{ row.target_id }}</a></td><td>{{ row.result() }}</td></tr>
+<tr class="audit-diff"><td colspan="5"><details><summary>Before and after<span class="vh"> for entry {{ row.id }}</span></summary><p>{{ row.summary }}</p>{% if !row.changes.is_empty() %}<ul>{% for c in row.changes %}<li><code>{{ c }}</code></li>{% endfor %}</ul>{% endif %}{% if !row.before_json.is_empty() %}<h3>Before</h3><pre class="code">{{ row.before_json }}</pre><h3>After</h3><pre class="code">{{ row.after_json }}</pre>{% endif %}</details></td></tr>
+{% else %}<tr><td colspan="5" class="empty">{% if filtered %}No audit entries match these filters. <a href="/admin/audit">Clear filters</a>{% else %}No audit entries yet.{% endif %}</td></tr>{% endfor %}
 </tbody>
 </table>
 </div>

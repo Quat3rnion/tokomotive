@@ -706,6 +706,7 @@ async fn dashboard_encrypts_and_masks_credentials_and_picker_access() {
         .post(format!("{}/admin/mcp/1/test", f.base))
         .header("cookie", "tokomotive_session=mcp-admin")
         .header("origin", &f.base)
+        .form(&[("expect", "alpha")])
         .send()
         .await
         .unwrap();

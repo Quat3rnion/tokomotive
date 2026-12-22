@@ -597,7 +597,7 @@ pub async fn load(
         fail_closed: bool,
         max_text_bytes: i64,
     }
-    let rows: Vec<Stored> = sqlx::query_as("SELECT DISTINCT s.name,s.rules,s.hook_url,s.fail_closed,s.max_text_bytes FROM guardrail_sets s JOIN guardrail_attachments a ON a.set_id=s.id WHERE a.route=? OR a.team_id=? OR a.key_id=? ORDER BY s.id")
+    let rows: Vec<Stored> = sqlx::query_as("SELECT DISTINCT s.name,s.rules,s.hook_url,s.fail_closed,s.max_text_bytes FROM guardrail_sets s JOIN guardrail_attachments a ON a.set_id=s.id WHERE s.enabled AND (a.route=? OR a.team_id=? OR a.key_id=?) ORDER BY s.id")
         .bind(route).bind(team).bind(key).fetch_all(db).await?;
     Engine::new(
         rows.into_iter()

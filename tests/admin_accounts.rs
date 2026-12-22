@@ -991,10 +991,15 @@ async fn audit_records_mutations_without_secrets_and_has_filters_and_retention()
             .status(),
         303
     );
-    for (page, id) in [(1, 2), (2, 1)] {
+    let newest: i64 =
+        sqlx::query_scalar("SELECT max(id) FROM admin_audit WHERE target_type='teams'")
+            .fetch_one(&a.st.db)
+            .await
+            .unwrap();
+    for (cursor, id) in [(String::new(), 2), (format!("&after={newest}"), 1)] {
         let html =
             a.c.get(format!(
-                "{}/admin/audit?account=chief&target=teams&limit=1&page={page}",
+                "{}/admin/audit?account=chief&target=teams&limit=1{cursor}",
                 a.url
             ))
             .header("cookie", &owner)
@@ -1008,7 +1013,11 @@ async fn audit_records_mutations_without_secrets_and_has_filters_and_retention()
         assert!(html.contains("<table class=\"audit-table\">"));
         assert!(html.contains("<summary>Before and after"));
         assert!(html.contains(&format!("teams / {id}")));
-        assert!(html.contains(if page == 1 { "page=2" } else { "page=1" }));
+        assert!(html.contains(if cursor.is_empty() {
+            "after="
+        } else {
+            "before="
+        }));
     }
     let html =
         a.c.get(format!("{}/admin/audit?since=2099-01-01T00:00", a.url))
@@ -1123,7 +1132,7 @@ async fn audit_table_defaults_to_25_entries_and_keeps_explicit_page_size() {
         for column in ["Time (UTC)", "Account", "Action", "Target", "Result"] {
             assert!(html.contains(&format!("scope=\"col\">{column}</th>")));
         }
-        assert!(html.contains("page=2"));
+        assert!(html.contains("after="));
         assert!(html.contains("target=teams"));
         assert!(html.contains("role=\"region\" aria-label=\"Audit entries\" tabindex=\"0\""));
     }

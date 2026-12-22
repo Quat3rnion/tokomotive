@@ -108,7 +108,7 @@ impl Permissions {
     }
 }
 pub async fn cache_tools(st: &AppState, id: i64, tools: &[Value]) -> anyhow::Result<()> {
-    sqlx::query("UPDATE mcp_servers SET tools_json=? WHERE id=?")
+    sqlx::query("UPDATE mcp_servers SET tools_json=?,tools_at=unixepoch() WHERE id=?")
         .bind(serde_json::to_string(tools)?)
         .bind(id)
         .execute(&st.db)
@@ -136,6 +136,48 @@ impl LogRetention {
                 .clamp(1, 1_000_000),
         })
     }
+}
+/// Virtual Keys (not revoked) and Teams that hold a grant on this server.
+pub async fn grant_counts(
+    db: impl sqlx::SqliteExecutor<'_>,
+    server: &str,
+) -> anyhow::Result<(i64, i64)> {
+    let prefix = format!("{server}/");
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM virtual_keys WHERE revoked_at IS NULL AND EXISTS(SELECT 1 FROM json_each(mcp_allow) WHERE substr(value,1,?1)=?2)),(SELECT count(*) FROM teams WHERE EXISTS(SELECT 1 FROM json_each(mcp_allow) WHERE substr(value,1,?1)=?2))")
+        .bind(prefix.len() as i64)
+        .bind(prefix)
+        .fetch_one(db)
+        .await?)
+}
+/// Remove `server/*` and `server/tool` grants, so that a later server with
+/// the same name does not inherit them.
+pub async fn remove_grants(c: &mut sqlx::SqliteConnection, server: &str) -> anyhow::Result<()> {
+    let prefix = format!("{server}/");
+    for table in ["virtual_keys", "teams"] {
+        sqlx::query(&format!("UPDATE {table} SET mcp_allow=(SELECT json_group_array(value) FROM json_each({table}.mcp_allow) WHERE substr(value,1,?1)<>?2) WHERE EXISTS(SELECT 1 FROM json_each({table}.mcp_allow) WHERE substr(value,1,?1)=?2)"))
+            .bind(prefix.len() as i64)
+            .bind(&prefix)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+/// Rewrite the `old/*` and `old/tool` grants of a renamed server.
+pub async fn rename_grants(
+    c: &mut sqlx::SqliteConnection,
+    old: &str,
+    new: &str,
+) -> anyhow::Result<()> {
+    let prefix = format!("{old}/");
+    for table in ["virtual_keys", "teams"] {
+        sqlx::query(&format!("UPDATE {table} SET mcp_allow=(SELECT json_group_array(CASE WHEN substr(value,1,?1)=?2 THEN ?3||substr(value,?1+1) ELSE value END) FROM json_each({table}.mcp_allow)) WHERE EXISTS(SELECT 1 FROM json_each({table}.mcp_allow) WHERE substr(value,1,?1)=?2)"))
+            .bind(prefix.len() as i64)
+            .bind(&prefix)
+            .bind(format!("{new}/"))
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
 }
 /// Delete at most 500 rows per tick, including incomplete calls.
 pub async fn purge_calls(db: &Db, now_ms: i64) -> anyhow::Result<u64> {
