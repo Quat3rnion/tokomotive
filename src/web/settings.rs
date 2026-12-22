@@ -28,7 +28,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/admin/search/provider-types", get(search_provider_types))
         .route("/admin/provider-form", get(provider_form))
         .route("/admin/routes", get(routes).post(create_route))
-        .route("/admin/routes/try", post(try_model))
+        .route("/admin/route-try", post(try_model))
         .route("/admin/routes/{name}", post(update_route))
         .route("/admin/routes/{name}/delete", post(delete_route))
         .route("/admin/routes/{name}/scores", get(adaptive_scores))
@@ -106,14 +106,20 @@ async fn route_capture(
     Path(name): Path<String>,
     Form(f): Form<CaptureForm>,
 ) -> Response {
-    tryr!(
+    let done = tryr!(
         sqlx::query("UPDATE routes SET capture_bodies=? WHERE name=?")
             .bind(f.enabled.is_some())
-            .bind(name)
+            .bind(&name)
             .execute(&st.db)
             .await
     );
-    saved("/admin/routes", "Body capture setting saved.")
+    if done.rows_affected() == 0 {
+        return form_error("This Route was renamed or deleted. Reload the page and try again.");
+    }
+    saved(
+        &format!("/admin/routes#r-{name}"),
+        &format!("Body capture setting of Route {name} saved."),
+    )
 }
 async fn key_capture(
     _: Admin,
@@ -634,6 +640,20 @@ async fn change_password(
     )
 }
 
+pub(super) const STALE_ROUTE: &str =
+    "This Route changed in another tab. Reload the page and try again.";
+
+/// A short digest of stored Route data, to refuse a save from a stale form.
+pub(super) fn rev(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(&hash.finalize()[..8])
+}
+
 #[derive(Template)]
 #[template(path = "routes.html")]
 struct RoutesPage {
@@ -643,6 +663,7 @@ struct RoutesPage {
     base: Base,
     routes: Vec<RouteView>,
     providers: Vec<String>,
+    search: String,
 }
 impl RoutesPage {
     fn default_semantic(&self) -> crate::semantic_cache::Policy {
@@ -667,6 +688,8 @@ struct RouteView {
     strategy: String,
     deployments: Vec<DeploymentCfg>,
     fallbacks: String,
+    rev: String,
+    rule_ids: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -718,6 +741,13 @@ async fn routes(
                 ..Default::default()
             }
         };
+        // Read the digest first: a later change makes the form stale.
+        let config: String = tryr!(
+            sqlx::query_scalar("SELECT config_json FROM routes WHERE name=?")
+                .bind(&r.name)
+                .fetch_one(&st.db)
+                .await
+        );
         let deployments:Vec<String>=tryr!(sqlx::query_scalar("SELECT j.value FROM routes r,json_each(r.config_json,'$.deployments') j WHERE r.name=? ORDER BY CAST(j.key AS INTEGER) LIMIT 51 OFFSET ?")
             .bind(&r.name).bind(deployment_q.offset()).fetch_all(&st.db).await);
         let mut deployment_pager =
@@ -814,6 +844,11 @@ async fn routes(
                 .into(),
             deployments,
             fallbacks: r.fallbacks.join(", "),
+            rev: rev(&[&config]),
+            rule_ids: tryr!(crate::route_rules::load(&st.db, &r.name).await)
+                .into_iter()
+                .map(|rule| (rule.id, rule.name))
+                .collect(),
         });
     }
     let providers = tryr!(db::search_names(&st.db, "providers", "").await)
@@ -821,12 +856,13 @@ async fn routes(
         .map(|p| p.name)
         .collect();
     render(RoutesPage {
-        key_choices: tryr!(sqlx::query_as("SELECT k.id,u.name || ' / ' || k.label FROM virtual_keys k JOIN users u ON u.id=k.user_id ORDER BY u.name,k.label,k.id LIMIT 200").fetch_all(&st.db).await),
+        key_choices: tryr!(sqlx::query_as("SELECT k.id,u.name || ' / ' || CASE k.label WHEN '' THEN k.prefix || '…' ELSE k.label || ' (' || k.prefix || '…)' END FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>?) AND u.disabled=0 ORDER BY u.name,k.label,k.id LIMIT 200").bind(db::now_s()).fetch_all(&st.db).await),
         provider_choices: tryr!(db::small_choices(&st.db, "providers").await),
         pager,
         base: Base::new(&st),
         routes,
         providers,
+        search: q.q.clone(),
     })
 }
 
@@ -919,6 +955,25 @@ async fn try_model(_: Admin, State(st): State<AppState>, Form(f): Form<TryModelF
             Ok(id) => id,
             Err(_) => return bad("Choose a Virtual Key."),
         };
+        // The Proxy refuses these keys before it resolves the name.
+        let state: Option<(bool, bool)> = tryr!(
+            sqlx::query_as("SELECT k.revoked_at IS NOT NULL OR u.disabled!=0,IFNULL(k.expires_at<=?,0) FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE k.id=?")
+                .bind(db::now_s())
+                .bind(id)
+                .fetch_optional(&st.db)
+                .await
+        );
+        let refusal = match state {
+            Some((true, _)) => Some("401: invalid API key"),
+            Some((false, true)) => Some("401: Virtual Key expired"),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return render(ResolutionView {
+                steps: vec![],
+                result: refusal.into(),
+            });
+        }
         let row: Option<(Option<String>, Option<String>)> = tryr!(
             sqlx::query_as("SELECT allowed_models,allowed_providers FROM virtual_keys WHERE id=?")
                 .bind(id)
@@ -1061,6 +1116,7 @@ struct RouteForm {
     name: String,
     strategy: String,
     fallbacks: String,
+    rev: Option<String>,
     providers: Vec<String>,
     models: Vec<String>,
     weights: Vec<String>,
@@ -1090,6 +1146,7 @@ impl RouteForm {
                 "name" => f.name = value,
                 "strategy" => f.strategy = value,
                 "fallbacks" => f.fallbacks = value,
+                "rev" => f.rev = Some(value),
                 "deployment_provider" => f.providers.push(value),
                 "deployment_model" => f.models.push(value),
                 "deployment_weight" => f.weights.push(value),
@@ -1101,10 +1158,13 @@ impl RouteForm {
 
     /// Builds deployments from the rows. Blank rows are ignored.
     /// `Config::validate` checks providers and weights after this.
-    fn deployments(&self) -> Result<Vec<DeploymentCfg>, &'static str> {
+    fn deployments(&self) -> Result<Vec<DeploymentCfg>, (&'static str, &'static str)> {
         let rows = self.providers.len();
         if self.models.len() != rows || self.weights.len() != rows {
-            return Err("Each Deployment needs a Provider, a model and a weight. Reload the page.");
+            return Err((
+                "",
+                "Each Deployment needs a Provider, a model and a weight. Reload the page.",
+            ));
         }
         let mut out = Vec::new();
         for ((provider, model), weight) in
@@ -1115,14 +1175,17 @@ impl RouteForm {
                 continue;
             }
             if provider.is_empty() {
-                return Err("Choose a Provider for each Deployment.");
+                return Err((
+                    "deployment_provider",
+                    "Choose a Provider for each Deployment.",
+                ));
             }
             let weight = if weight.is_empty() {
                 1
             } else {
                 weight
                     .parse()
-                    .map_err(|_| "Weight must be a positive integer.")?
+                    .map_err(|_| ("deployment_weight", "Weight must be a positive integer."))?
             };
             out.push(DeploymentCfg {
                 provider: provider.into(),
@@ -1131,7 +1194,7 @@ impl RouteForm {
             });
         }
         if out.is_empty() && self.deployment_count.is_empty() {
-            return Err("Add at least one Deployment.");
+            return Err(("deployment_provider", "Add at least one Deployment."));
         }
         Ok(out)
     }
@@ -1153,19 +1216,40 @@ async fn update_route(
 }
 async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -> Response {
     let _guard = st.settings_write.lock().await;
+    // A stale form must not reach the splice of its Deployment page.
+    if let Some(name) = &old {
+        let config: Option<String> = tryr!(
+            sqlx::query_scalar("SELECT config_json FROM routes WHERE name=?")
+                .bind(name)
+                .fetch_optional(&st.db)
+                .await
+        );
+        let Some(config) = config else {
+            return form_error("Route not found.");
+        };
+        if f.rev.as_ref().is_some_and(|sent| sent != &rev(&[&config])) {
+            return form_error(STALE_ROUTE);
+        }
+    }
     let deployments = match f.deployments() {
         Ok(v) => v,
-        Err(e) => return form_error(e),
+        Err(("", e)) => return form_error(e),
+        Err((field, e)) => return field_error(field, e),
     };
     let strategy: Strategy = match serde_json::from_value(serde_json::Value::String(f.strategy)) {
         Ok(v) => v,
-        Err(_) => return form_error("Choose the strategy Priority, Round robin or Weighted."),
+        Err(_) => {
+            return field_error(
+                "strategy",
+                "Choose the strategy Priority, Round robin or Weighted.",
+            );
+        }
     };
     let added = old.is_none();
     let session_affinity = match f.session_affinity.as_deref() {
         Some("on") => true,
         Some("off") | None => false,
-        _ => return form_error("Choose Session affinity On or Off."),
+        _ => return field_error("session_affinity", "Choose Session affinity On or Off."),
     };
     let mut route = RouteCfg {
         cache: Default::default(),
@@ -1176,13 +1260,17 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         fallbacks: csv(&f.fallbacks),
     };
     let mut cfg = tryr!(runtime(&st).await);
+    // The Deployments before this save.
+    let mut stored = Vec::new();
     if let Some(name) = &old {
         let Some(original) = cfg.routes.iter().find(|r| &r.name == name) else {
             return form_error("Route not found.");
         };
         route.cache = original.cache.clone();
+        stored = original.deployments.clone();
         if name != &route.name && tryr!(crate::route_rules::referenced(&st.db, name).await) {
-            return form_error(
+            return field_error(
+                "name",
                 "A Route rule uses this Route. Remove that action before you rename it.",
             );
         }
@@ -1209,7 +1297,8 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
             route.deployments = all;
         }
         if name != &route.name && cfg.routes.iter().any(|r| r.fallbacks.contains(name)) {
-            return form_error(
+            return field_error(
+                "name",
                 "Another Route uses this Route as a Fallback. Remove that Fallback before you rename it.",
             );
         }
@@ -1219,35 +1308,50 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         route.cache.enabled = match v {
             "on" => true,
             "off" => false,
-            _ => return form_error("Choose Cache On or Off."),
+            _ => return field_error("cache_enabled", "Choose Cache On or Off."),
         };
     }
     if let Some(v) = f.cache_ttl_secs.as_deref() {
         route.cache.ttl_secs = match v.parse::<u64>() {
             Ok(n) if n > 0 => n,
-            _ => return form_error("Cache lifetime must be a whole number of seconds, 1 or more."),
+            _ => {
+                return field_error(
+                    "cache_ttl_secs",
+                    "Cache lifetime must be a whole number of seconds, 1 or more.",
+                );
+            }
         };
     }
     if let Some(v) = f.cache_scope {
         route.cache.scope = match serde_json::from_value(serde_json::Value::String(v)) {
             Ok(v) => v,
-            Err(_) => return form_error("Choose cache scope Key, Team or Global."),
+            Err(_) => return field_error("cache_scope", "Choose cache scope Key, Team or Global."),
         };
     }
     let mut semantic = tryr!(serde_json::to_value(&route.cache.semantic));
     for (field, value) in f.semantic {
+        let name = format!("semantic_{field}");
         semantic[&field] = match field.as_str() {
             "enabled" => match value.as_str() {
                 "on" => serde_json::Value::Bool(true),
                 "off" => serde_json::Value::Bool(false),
-                _ => return form_error("Choose Semantic cache On or Off."),
+                _ => return field_error(&name, "Choose Semantic cache On or Off."),
             },
             "embedding_model" | "scope" | "input" => {
                 serde_json::Value::String(value.trim().to_owned())
             }
-            _ => match serde_json::from_str::<serde_json::Value>(&value) {
+            "threshold" => match serde_json::from_str::<serde_json::Value>(&value) {
                 Ok(n) if n.is_number() => n,
-                _ => return form_error("Enter valid numbers for the semantic cache settings."),
+                _ => return field_error(&name, "Semantic similarity must be between 0 and 1."),
+            },
+            _ => match value.parse::<u64>() {
+                Ok(n) => n.into(),
+                _ => {
+                    return field_error(
+                        &name,
+                        "Use a whole number, 1 or more, for this semantic cache setting.",
+                    );
+                }
             },
         };
     }
@@ -1255,15 +1359,52 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
         Ok(policy) => policy,
         Err(_) => {
             return form_error(
-                "Check the semantic cache settings. Use whole numbers for limits and lifetime.",
+                "Check the semantic cache settings. Choose a listed scope and text to embed.",
             );
         }
     };
+    if let Err((field, e)) = route.cache.semantic.check() {
+        return field_error(field, e);
+    }
+    if let Err(e) = crate::config::validate_name(&route.name) {
+        return field_error("name", e);
+    }
+    if cfg.routes.iter().any(|r| r.name == route.name) {
+        return field_error(
+            "name",
+            format!("A Route named {} already exists.", route.name),
+        );
+    }
+    if route.deployments.is_empty() {
+        return field_error("deployment_provider", "Add at least one Deployment.");
+    }
+    if let Err((field, e)) = route.check_deployments(&cfg.providers) {
+        return field_error(field, e);
+    }
+    // A paged editor can remove stored duplicates one page at a time, so
+    // there it refuses only a duplicate that this save adds.
+    let count = |list: &[DeploymentCfg], d: &DeploymentCfg| {
+        list.iter()
+            .filter(|x| x.provider == d.provider && x.model == d.model)
+            .count()
+    };
+    if let Some(d) = route.deployments.iter().find(|d| {
+        let n = count(&route.deployments, d);
+        n > 1 && (stored.len() <= 50 || n > count(&stored, d))
+    }) {
+        return field_error(
+            "deployment_model",
+            format!(
+                "{} / {} is in the list twice. Keep one row and set its weight.",
+                d.provider, d.model
+            ),
+        );
+    }
     cfg.routes.push(route.clone());
     if let Some(original_name) = &old {
         let rules = tryr!(crate::route_rules::load(&st.db, original_name).await);
         if let Err(e) = crate::route_rules::validate_deployments(&rules, &route.deployments) {
-            return form_error(e);
+            return field_error("deployment_provider", e);
         }
     }
     if let Err(e) = cfg.validate() {
@@ -1273,14 +1414,23 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
     let catalog = st.catalog();
     for name in &route.fallbacks {
         if name == &route.name {
-            return form_error(format!(
-                "Route {name} cannot be its own Fallback. Name another Route or a Model."
-            ));
+            return field_error(
+                "fallbacks",
+                format!("Route {name} cannot be its own Fallback. Name another Route or a Model."),
+            );
         }
-        if !cfg.routes.iter().any(|r| &r.name == name) && catalog.resolve(name).is_none() {
-            return form_error(format!(
-                "Unknown Fallback: {name}. Use the name of another Route or of a Model on the Models page."
-            ));
+        // Exact names only: `Catalog::resolve` also matches dated prefixes.
+        let model = catalog
+            .models
+            .iter()
+            .any(|m| &m.name == name || m.aliases.contains(name));
+        if !model && !cfg.routes.iter().any(|r| &r.name == name) {
+            return field_error(
+                "fallbacks",
+                format!(
+                    "Unknown Fallback: {name}. Use the name of another Route or of a Model on the Models page."
+                ),
+            );
         }
     }
     let mut tx = tryr!(db::begin_write(&st.db, "route_settings").await);
@@ -1303,14 +1453,20 @@ async fn save_route(_: Admin, st: AppState, old: Option<String>, f: RouteForm) -
     if let Err(e) = written {
         let e = anyhow::Error::from(e);
         if is_unique_violation(&e) {
-            return form_error(format!("A Route named {} already exists.", route.name));
+            return field_error(
+                "name",
+                format!("A Route named {} already exists.", route.name),
+            );
         }
         return internal(e);
     }
     tryr!(tx.commit().await);
     tryr!(st.reload_settings().await);
     let verb = if added { "added" } else { "saved" };
-    saved("/admin/routes", &format!("Route {} {verb}.", route.name))
+    saved(
+        &format!("/admin/routes#r-{}", route.name),
+        &format!("Route {} {verb}.", route.name),
+    )
 }
 async fn delete_route(_: Admin, State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let _guard = st.settings_write.lock().await;

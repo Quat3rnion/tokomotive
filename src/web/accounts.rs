@@ -108,7 +108,7 @@ pub(crate) const SELF_SERVICE: &[&str] = &[
     "/admin/settings/password",
     "/admin/oidc/link",
 ];
-pub(crate) const READ_ONLY_POSTS: &[&str] = &["/admin/routes/try"];
+pub(crate) const READ_ONLY_POSTS: &[&str] = &["/admin/route-try"];
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()

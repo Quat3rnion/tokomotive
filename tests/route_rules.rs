@@ -79,7 +79,7 @@ impl App {
     async fn try_model(&self, session: &str) -> String {
         let r = self
             .c
-            .post(format!("{}/admin/routes/try", self.url))
+            .post(format!("{}/admin/route-try", self.url))
             .header("cookie", "tokomotive_session=rules-session")
             .header("origin", &self.url)
             .form(&[
@@ -223,6 +223,14 @@ async fn reject_action_has_native_error_formats_and_first_match_wins() {
 async fn each_condition_matches_only_its_request_attributes() {
     let a = app().await;
     let body = json!({"model":"primary","messages":[{"role":"user","content":"hello"}]});
+    // Rules accept only identities that exist; 999 is one that does not match.
+    for sql in [
+        "INSERT INTO teams(id,name,created_at) VALUES(999,'other',0)",
+        "INSERT INTO users(id,name,created_at) VALUES(999,'other',0)",
+        "INSERT INTO virtual_keys(id,user_id,key_hash,prefix,created_at) VALUES(999,999,'other','other',0)",
+    ] {
+        sqlx::query(sql).execute(&a.st.db).await.unwrap();
+    }
     for (field, yes, no) in [
         ("key_id", "1", "999"),
         ("user_id", "1", "999"),
