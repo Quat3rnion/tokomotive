@@ -12,9 +12,9 @@
 {% endif %}
 
 {% include "search.html" %}
-<h2 id="models-h">All Models</h2>
+<h2 id="models-h">{% if let Some(t) = filter_team %}Models with an override for Team {{ t }}{% elif !pager.search.is_empty() %}Matching Models{% else %}All Models{% endif %}</h2>
 {% if models.is_empty() %}
-<p class="panel empty">No Models yet.{% if !base.simple %} Requests are Unpriced until their model name matches a Model with a Cost Card.{% endif %}{% if !providers.is_empty() %} Add one below.{% endif %}</p>
+<p class="panel empty">{% if !pager.search.is_empty() %}No Model matches this search. <a href="/admin/models">Show all Models</a>{% elif filter_team.is_some() %}This Team has no overrides. <a href="/admin/models">Show all Models</a>{% else %}No Models yet.{% if !base.simple %} Requests are Unpriced until their model name matches a Model with a Cost Card.{% endif %}{% if !providers.is_empty() && !base.viewer %} Add one below.{% endif %}{% endif %}</p>
 {% else %}
 <div class="panel scroll">
 <table class="cards-sm models">
@@ -28,8 +28,8 @@
   <tbody>
   {% for m in models %}
   <tr id="m{{ m.id }}">
-    <th scope="row"><a href="/admin/models/{{ m.id }}">{{ m.name }}</a></th>
-    <td data-label="Provider">{{ m.provider }}</td>
+    <th scope="row"><a href="/admin/models/{{ m.id }}">{{ m.name }}</a> <button type="button" class="ghost" data-copy="{{ m.name }}" aria-label="Copy Model name {{ m.name }}">Copy</button></th>
+    <td data-label="Provider"><a href="{{ m.provider_href }}">{{ m.provider }}</a></td>
     <td data-label="Aliases" class="muted{% if m.aliases.is_empty() %} none{% endif %}">{% if m.aliases.is_empty() %}<span class="vh">none</span>{% else %}{{ m.aliases }}{% endif %}</td>
     {% if !base.simple %}{% if let Some(c) = m.cost %}
     <td class="n rate">{{ c.input }}</td><td class="n rate">{{ c.output }}</td><td class="n rate">{{ c.cache_read }}</td>
@@ -37,7 +37,7 @@
     <td class="n rate">{{ c.image_input }}</td><td class="n rate">{{ c.image_output }}</td><td class="n rate">{{ c.service_units }}</td><td class="n rate">{{ c.tier_count }}</td>
     <td class="rates-sm" data-label="Cost Card ($/M)"><dl class="kv">{% for (label, value) in c.pairs() %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl></td>
     {% else %}
-    <td colspan="9" data-label="Cost Card"><span class="tag warn">Unpriced: no Cost Card</span> <a href="/admin/models/{{ m.id }}#cost">Add a Cost Card<span class="vh"> for {{ m.name }}</span></a></td>
+    <td colspan="9" data-label="Cost Card"><span class="tag warn">Unpriced: no Cost Card</span>{% if !base.viewer %} <a href="/admin/models/{{ m.id }}#cost">Add a Cost Card<span class="vh"> for {{ m.name }}</span></a>{% endif %}</td>
     {% endif %}
     <td data-label="Price"><span class="tag{% if m.price_tag == "Explicit rates" %} info{% endif %}" title="{{ m.price_title }}">{{ m.price_tag }}</span></td>
     <td class="n" data-label="Team overrides">{{ m.overrides }}</td>
@@ -48,10 +48,15 @@
 </table>
 </div>
 {% endif %}
+{% include "pager.html" %}
 
 {% if !base.simple %}
 <section class="panel" id="markup" aria-labelledby="markup-h" tabindex="-1">
   <h2 id="markup-h">Default Markup</h2>
+  {% if base.viewer %}
+  <dl class="kv"><div><dt>Default Markup</dt><dd>{{ default_markup }}%</dd></div></dl>
+  <p class="hint">Users pay the Cost Card rates plus this percentage for each Model that has no Price Card.</p>
+  {% else %}
   <form method="post" action="/admin/settings/markup" class="stack">
     <div class="row">
       <div class="field">
@@ -63,9 +68,11 @@
     <p class="hint" id="markup-help">Users pay the Cost Card rates plus this percentage for each Model that has no Price Card. 0 means Price equals Cost.</p>
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>
+  {% endif %}
 </section>
 {% endif %}
 
+{% if !base.viewer %}
 <section class="panel" aria-labelledby="add-model-h">
   <h2 id="add-model-h">Add a Model</h2>
   {% if providers.is_empty() %}
@@ -89,5 +96,5 @@
   </form>
   {% endif %}
 </section>
-{% include "pager.html" %}
+{% endif %}
 {% endblock %}

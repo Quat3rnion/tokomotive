@@ -7,28 +7,28 @@
 {% block content %}
 <h1>Virtual Keys</h1>
 <p class="muted">A Virtual Key lets one client use the Proxy for one User. Give each client its own key, so that you can revoke it alone.</p>
-{% include "search.html" %}
-
 {% if let Some(k) = new_key %}
 <section class="panel" aria-labelledby="new-key-h" tabindex="-1" data-focus>
-  <h2 id="new-key-h">New Virtual Key</h2>
+  <h2 id="new-key-h">New Virtual Key for {{ k.user }}{% if !k.label.is_empty() %} ({{ k.label }}){% endif %}</h2>
   <p>Copy the key now. The Proxy keeps only a hash, so you cannot see this key again.</p>
-  <div class="copy-row"><code class="secret">{{ k }}</code><button type="button" data-copy="{{ k }}">Copy key</button></div>
+  <div class="copy-row"><code class="secret">{{ k.secret }}</code><button type="button" data-copy="{{ k.secret }}">Copy key</button></div>
   <p>Proxy base URL: <code class="url">{{ base.proxy_url }}</code> <button type="button" class="ghost" data-copy="{{ base.proxy_url }}" aria-label="Copy the Proxy base URL">Copy</button></p>
   <p class="muted">Example request in the OpenAI format. For the Anthropic format, send to <code>{{ base.proxy_url }}/messages</code> with the <code>x-api-key</code> header. Use a Model name, a Route name or <code>provider/model</code>.</p>
-  <pre class="code"><code>curl {{ base.proxy_url }}/chat/completions \
-  -H "Authorization: Bearer {{ k }}" \
-  -H "Content-Type: application/json" \
-  -d '{"model": "MODEL", "messages": [{"role": "user", "content": "Hello"}]}'</code></pre>
+  <pre class="code"><code>{{ k.example }}</code></pre>
+  <p><button type="button" class="ghost" data-copy="{{ k.example }}" aria-label="Copy the example request">Copy example</button></p>
+  <p><a href="{{ k.done }}">Done, I copied the key</a></p>
 </section>
-{% endif %}
+{% else %}
+{% include "search.html" %}
 
+{% if !base.viewer %}
 <section class="panel" aria-labelledby="add-key-h">
   <h2 id="add-key-h">Add a Virtual Key</h2>
   {% if !has_users %}
   <p class="empty">Add a User before you add a Virtual Key. <a href="/admin/users">Go to Users</a></p>
   {% else %}
   <form method="post" action="/admin/keys" class="stack">
+    <input type="hidden" name="rendered_mode" value="{% if base.simple %}simple{% else %}full{% endif %}">
     <div class="row">
       <div class="field"><label for="key-user">User</label>{% call picker::entity("key-user", "user_name", filter_user.as_deref().unwrap_or_default(), "users", user_choices, "Choose a User", true) %}</div>
       <div class="field"><label for="key-label">Label</label><input id="key-label" name="label" placeholder="laptop" aria-describedby="key-label-help"><p class="hint" id="key-label-help">Where the key is used.</p></div>
@@ -57,33 +57,44 @@
   </form>
   {% endif %}
 </section>
+{% endif %}
 
-<h2 id="keys-h">{% if let Some(u) = filter_user %}Keys of {{ u }}{% else %}Active keys{% endif %}</h2>
+<h2 id="keys-h">{% if let Some(u) = filter_user %}Keys of {{ u }}{% elif !pager.search.is_empty() %}Matching keys{% else %}Active keys{% endif %}</h2>
 {% if filter_user.is_some() %}<p><a href="/admin/keys">Show the keys of all Users</a></p>{% endif %}
 <div class="panel scroll">
 <table class="keys cards-sm">
-  <thead><tr><th scope="col">Key</th><th scope="col">User</th><th scope="col">Models</th><th scope="col">Provider Access</th>{% if !base.simple %}<th scope="col">Rate Limits</th>{% endif %}<th scope="col">Created (UTC)</th><th scope="col">Last used (UTC)</th><th scope="col"><span class="vh">Actions</span></th></tr></thead>
+  <thead><tr><th scope="col">Key</th><th scope="col">User</th><th scope="col">Models</th><th scope="col">Provider Access</th>{% if !base.simple %}<th scope="col">Rate Limits</th><th scope="col">Budget</th>{% endif %}<th scope="col">Created (UTC)</th><th scope="col">Last used (UTC)</th><th scope="col"><span class="vh">Actions</span></th></tr></thead>
   <tbody>
   {% for k in keys %}
   <tr id="k{{ k.id }}">
-    <th scope="row"><code>{{ k.prefix }}…</code>{% if !k.label.is_empty() %}<span class="sub">{{ k.label }}</span>{% endif %}{% if !k.expires.is_empty() %}<span class="sub">Expires {{ k.expires }} UTC</span>{% endif %}{% if k.expired %}<span class="tag bad">expired</span>{% endif %}</th>
-    <td data-label="User"><span class="trunc" title="{{ k.user }}">{{ k.user }}</span></td>
+    <th scope="row"><code>{{ k.prefix }}…</code> <button type="button" class="ghost" data-copy="{{ k.prefix }}" aria-label="Copy the key prefix {{ k.prefix }}">Copy</button>{% if !k.label.is_empty() %}<span class="sub" title="{{ k.label }}">{{ k.label }}</span>{% endif %}{% if !k.expires.is_empty() %}<span class="sub">Expires {{ k.expires }} UTC</span>{% endif %}{% if k.expired %}<span class="tag bad">expired</span>{% endif %}{% if base.viewer %}<details><summary>Access<span class="vh"> of key {{ k.prefix }}</span></summary><dl class="kv"><div><dt>MCP tool access</dt><dd>{% if k.mcp_access.all %}All MCP servers and tools{% elif k.mcp_access.display().is_empty() %}None{% else %}{{ k.mcp_access.display() }}{% endif %}</dd></div><div><dt>Body capture</dt><dd>{% if k.capture_bodies %}On{% else %}Off{% endif %}</dd></div></dl></details>{% endif %}</th>
+    <td data-label="User"><span class="trunc" title="{{ k.user }}">{{ k.user }}</span>{% if k.user_disabled %} <span class="tag warn">User disabled</span>{% endif %}</td>
     <td data-label="Models" class="wrap"><span class="clamp" title="{{ k.models }}">{{ k.models }}</span></td>
     <td data-label="Provider Access" class="wrap">{{ k.access }}</td>
-    {% if !base.simple %}<td data-label="Rate Limits" class="wrap">{{ k.limits }}<span class="sub">{{ k.budget_view.summary }} spent in window / budget. {% if k.budget_view.window == "calendar" %}{{ k.budget_view.period }}. {% endif %}{{ k.budget_view.resets }}</span></td>{% endif %}
+    {% if !base.simple %}<td data-label="Rate Limits" class="wrap">{{ k.limits }}</td>
+    <td data-label="Budget" class="wrap">{{ k.budget_view.line }}{% if k.budget_view.over %} <span class="tag bad">{% if k.budget_view.used != "-" %}{{ k.budget_view.used }}, {% endif %}over Budget</span>{% endif %}{% if !k.budget_view.resets.is_empty() %} <span class="sub">{{ k.budget_view.resets }}</span>{% endif %}</td>{% endif %}
     <td data-label="Created (UTC)"><time datetime="{{ k.created.iso }}">{{ k.created.short }}</time></td>
     <td data-label="Last used (UTC)">{% if k.last_used.iso.is_empty() %}{{ k.last_used.short }}{% else %}<time datetime="{{ k.last_used.iso }}">{{ k.last_used.short }}</time>{% endif %}</td>
-    <td><div class="actions">
+    <td><div class="actions">{% if !base.viewer %}
       <button type="button" class="ghost" data-toggle="edit-k{{ k.id }}" aria-expanded="false" aria-controls="edit-k{{ k.id }}" aria-label="Edit key {{ k.prefix }} ({{ k.user }})">Edit</button>
       <form class="inline" method="post" action="/admin/keys/{{ k.id }}/revoke" data-confirm="Revoke key {{ k.prefix }} of {{ k.user }}? Clients that use it are refused at once. You cannot undo this."><button class="danger" aria-label="Revoke key {{ k.prefix }} ({{ k.user }})">Revoke</button></form>
-    </div></td>
+    {% endif %}</div></td>
   </tr>
+  {% if !base.viewer %}
   <tr id="edit-k{{ k.id }}" class="edit-row" data-collapse>
-    <td colspan="{% if base.simple %}7{% else %}8{% endif %}"><div class="edit-panel">
+    <td colspan="{% if base.simple %}7{% else %}9{% endif %}"><div class="edit-panel">
       <form method="post" action="/admin/keys/{{ k.id }}" class="stack" aria-label="Edit key {{ k.prefix }}">
+        <input type="hidden" name="rendered_mode" value="{% if base.simple %}simple{% else %}full{% endif %}">
+        <div class="row">
+          <div class="field"><label for="k{{ k.id }}-label">Label</label><input id="k{{ k.id }}-label" name="label" value="{{ k.label }}"></div>
+          <div class="field grow"><label for="k{{ k.id }}-models">Allowed models</label>{% let models_id = format!("k{}-models", k.id) %}{% call picker::model(models_id, "allowed_models", k.allowed.as_str(), "multi", "model,route,provider", "", "", "", "", false) %}<p class="hint">Empty allows all.</p></div>
+        </div>
         <fieldset>
           <legend>Provider Access for {{ k.prefix }}…</legend>
           {% call controls::provider_access(provider_choices, k.provider_names.as_str(), "") %}
+          {% if provider_choices.is_some() && !k.unavailable.is_empty() %}<div class="checks">{% for n in k.unavailable %}<label class="check"><input type="checkbox" name="allowed_providers" value="{{ n }}" checked> {{ n }} <span class="tag warn">unavailable</span></label>{% endfor %}</div>{% endif %}
+          {% if !k.unavailable.is_empty() %}<p class="hint">An unavailable Provider does not exist any more. The key keeps it until you remove it.</p>{% endif %}
+          {% if !k.provider_names.is_empty() %}<label class="check"><input type="checkbox" name="clear_providers"> Allow all API-key Providers (remove this restriction)</label>{% endif %}
         </fieldset>
         <div class="row">
           <label>Expires at (UTC) <input type="datetime-local" name="expires_at" value="{{ k.expires }}"></label>
@@ -113,8 +124,9 @@
       </form>
     </div></td>
   </tr>
+  {% endif %}
   {% else %}
-  <tr><td colspan="{% if base.simple %}7{% else %}8{% endif %}" class="empty">No active keys. Add a User, then add a Virtual Key above.</td></tr>
+  <tr><td colspan="{% if base.simple %}7{% else %}9{% endif %}" class="empty">{% if !pager.search.is_empty() %}No active key matches this search. <a href="/admin/keys">Show all Virtual Keys</a>{% elif let Some(u) = filter_user %}{{ u }} has no active keys. <a href="/admin/keys">Show all Virtual Keys</a>{% else %}No active keys.{% if !base.viewer %} Add a User, then add a Virtual Key above.{% endif %}{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -123,14 +135,14 @@
 
 {% if !revoked.is_empty() %}
 <details class="panel" id="revoked-keys"{% if revoked_open %} open{% endif %}>
-  <summary>Revoked keys ({{ revoked.len() }})</summary>
+  <summary>Revoked keys ({{ revoked_total }})</summary>
   <p class="muted">Revoked keys cannot be used or changed. They stay for the Ledger.</p>
   <div class="scroll">
   <table>
     <thead><tr><th scope="col">Key</th><th scope="col">User</th><th scope="col">Created (UTC)</th><th scope="col">Last used (UTC)</th><th scope="col">Revoked (UTC)</th></tr></thead>
     <tbody>
     {% for k in revoked %}
-    <tr class="revoked" id="rk{{ k.id }}"><th scope="row"><code>{{ k.prefix }}…</code>{% if !k.label.is_empty() %}<span class="sub">{{ k.label }}</span>{% endif %}</th>
+    <tr class="revoked" id="rk{{ k.id }}"><th scope="row"><code>{{ k.prefix }}…</code>{% if !k.label.is_empty() %}<span class="sub" title="{{ k.label }}">{{ k.label }}</span>{% endif %}</th>
       <td><span class="trunc" title="{{ k.user }}">{{ k.user }}</span></td>
       <td><time datetime="{{ k.created.iso }}">{{ k.created.short }}</time></td><td>{{ k.last_used.short }}</td><td><time datetime="{{ k.revoked.iso }}">{{ k.revoked.short }}</time></td></tr>
     {% endfor %}
@@ -140,4 +152,7 @@
   {% let pager = revoked_pager %}{% include "pager.html" %}
 </details>
 {% endif %}
+{% endif %}
 {% endblock %}
+
+{% block scripts %}{% if !base.simple && !base.viewer && new_key.is_none() %}{% include "budget_script.html" %}{% endif %}{% endblock %}

@@ -53,9 +53,12 @@ async fn refresh(_: Admin, State(st): State<AppState>) -> Response {
             "/admin/settings#models-dev",
             "Model data refreshed. Unpinned Cost Cards are up to date.",
         ),
-        Err(e) => form_error(format!(
-            "Model data refresh failed. Old data is kept. {e:#}"
-        )),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "models.dev refresh failed");
+            form_error(
+                "Model data refresh failed. The old data is kept. The source must contain valid models.dev data: check the source URL and try again.",
+            )
+        }
     }
 }
 
@@ -221,7 +224,7 @@ pub(super) async fn alerts(st: &AppState) -> anyhow::Result<Vec<AlertView>> {
             // Display exact dollars, all Token Classes, and all Context Tiers.
             for (_,rates) in &mut out {
                 let r:crate::pricing::Rates=serde_json::from_str(rates)?;
-                *rates=format!("Input ${}; Output ${}; Cache read ${}; Cache write 5m ${}; Cache write 1h ${}; Image input ${}; Image output ${}",crate::pricing::fmt_rate(r.input),crate::pricing::fmt_rate(r.output),crate::pricing::fmt_rate(r.cache_read),crate::pricing::fmt_rate(r.cache_write_5m),crate::pricing::fmt_rate(r.cache_write_1h),crate::pricing::fmt_rate(r.image_input),crate::pricing::fmt_rate(r.image_output));
+                *rates=format!("Input ${}; Output ${}; Cache read ${}; Cache write 5m ${}; Cache write 1h ${}; Image input ${}; Image output ${}; Service units ${}",crate::pricing::fmt_rate(r.input),crate::pricing::fmt_rate(r.output),crate::pricing::fmt_rate(r.cache_read),crate::pricing::fmt_rate(r.cache_write_5m),crate::pricing::fmt_rate(r.cache_write_1h),crate::pricing::fmt_rate(r.image_input),crate::pricing::fmt_rate(r.image_output),crate::pricing::fmt_rate(r.service_units));
             }
             Ok(out)
         };

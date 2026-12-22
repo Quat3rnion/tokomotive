@@ -300,6 +300,72 @@ pub async fn update_model(db: &Db, id: i64, provider: &str, aliases: &[String]) 
     Ok(())
 }
 
+/// Change a Model's name. Virtual Keys store allowed Models by name, so
+/// their lists change in the same transaction. `keep` names stay as they
+/// are because they also mean something else (a Route).
+pub async fn rename_model(db: &Db, id: i64, old: &str, new: &str, keep: bool) -> Result<()> {
+    let mut tx = begin_write(db, "model_rename").await?;
+    sqlx::query("UPDATE models SET name = ? WHERE id = ?")
+        .bind(new)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if !keep {
+        sqlx::query(
+            "UPDATE virtual_keys SET allowed_models =
+               (SELECT json_group_array(CASE WHEN value = ?1 THEN ?2 ELSE value END)
+                FROM json_each(allowed_models))
+             WHERE json_valid(allowed_models)
+               AND EXISTS(SELECT 1 FROM json_each(allowed_models) WHERE value = ?1)",
+        )
+        .bind(old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What still needs a Model, apart from Routes: a sentence part, or `None`.
+pub async fn model_use(db: &Db, id: i64) -> Result<Option<&'static str>> {
+    let (ledger, batch, team): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM ledger WHERE model_id = ?1),
+           EXISTS(SELECT 1 FROM batch_jobs b, json_tree(b.snapshot_json) j
+                  WHERE b.accounted = 0 AND j.key = 'model_id' AND j.atom = ?1),
+           EXISTS(SELECT 1 FROM cards c WHERE c.model_id = ?1 AND c.kind = 'price'
+                  AND c.team_id IS NOT NULL AND c.spec != 'null'
+                  AND c.id = (SELECT MAX(c2.id) FROM cards c2 WHERE c2.model_id = c.model_id
+                              AND c2.team_id = c.team_id AND c2.kind = 'price'))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(if ledger {
+        Some("has Ledger Entries, so it stays for the records. Rename it instead.")
+    } else if batch {
+        Some("has a Batch job that is not accounted yet. Delete it after the job ends.")
+    } else if team {
+        Some("has a Team override. Remove the override first.")
+    } else {
+        None
+    })
+}
+
+/// Delete a Model with its Card Versions and price alerts.
+pub async fn delete_model(db: &Db, id: i64) -> Result<()> {
+    let mut tx = begin_write(db, "model_delete").await?;
+    for sql in [
+        "DELETE FROM models_dev_alerts WHERE model_id = ?",
+        "DELETE FROM cards WHERE model_id = ?",
+        "DELETE FROM models WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn add_cost_card(db: &Db, model_id: i64, rates: &CardRates) -> Result<i64> {
     add_card(db, model_id, None, "cost", serde_json::to_string(rates)?).await
 }
@@ -1088,11 +1154,13 @@ pub struct KeyRow {
     pub created_at: i64,
     pub rpm_limit: Option<i64>,
     pub tpm_limit: Option<i64>,
+    /// The Proxy refuses the keys of a disabled User.
+    pub user_disabled: bool,
 }
 
 pub async fn list_keys(db: &Db) -> Result<Vec<KeyRow>> {
     Ok(sqlx::query_as(
-        "SELECT k.capture_bodies, k.id, u.name AS user, k.prefix, k.label, k.allowed_models, k.allowed_providers, k.revoked_at, k.last_used_at, k.created_at, k.rpm_limit, k.tpm_limit
+        "SELECT k.capture_bodies, k.id, u.name AS user, k.prefix, k.label, k.allowed_models, k.allowed_providers, k.revoked_at, k.last_used_at, k.created_at, k.rpm_limit, k.tpm_limit, u.disabled AS user_disabled
          FROM virtual_keys k JOIN users u ON u.id = k.user_id ORDER BY k.revoked_at IS NOT NULL, u.name, k.id LIMIT 200",
     )
     .fetch_all(db)
@@ -1390,7 +1458,7 @@ pub async fn keys_page(
     revoked: bool,
 ) -> Result<Page<KeyRow>> {
     let mut b = sqlx::QueryBuilder::new(
-        "SELECT k.capture_bodies,k.id,u.name AS user,k.prefix,k.label,k.allowed_models,k.allowed_providers,k.revoked_at,k.last_used_at,k.created_at,k.rpm_limit,k.tpm_limit FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE ",
+        "SELECT k.capture_bodies,k.id,u.name AS user,k.prefix,k.label,k.allowed_models,k.allowed_providers,k.revoked_at,k.last_used_at,k.created_at,k.rpm_limit,k.tpm_limit,u.disabled AS user_disabled FROM virtual_keys k JOIN users u ON u.id=k.user_id WHERE ",
     );
     b.push(if revoked {
         "k.revoked_at IS NOT NULL"
@@ -1404,6 +1472,9 @@ pub async fn keys_page(
         .push_bind(q.q.clone())
         .push(")) > 0 OR instr(lower(u.name),lower(")
         .push_bind(q.q.clone())
+        .push(")) > 0 OR instr(lower(k.prefix),lower(")
+        // The page shows the prefix with "…", so a copied one may have it.
+        .push_bind(q.q.trim_end_matches('…').to_owned())
         .push(")) > 0)");
     q.keyset(&mut b, "k.id");
     Ok(Page::new(
@@ -1411,6 +1482,21 @@ pub async fn keys_page(
         q,
         |r: &KeyRow| r.id,
     ))
+}
+
+/// How many revoked keys match the User filter and the search text.
+pub async fn revoked_key_count(db: &Db, search: &str, user: Option<i64>) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM virtual_keys k JOIN users u ON u.id=k.user_id
+         WHERE k.revoked_at IS NOT NULL AND (?1 IS NULL OR k.user_id=?1)
+           AND (instr(lower(k.label),lower(?2))>0 OR instr(lower(u.name),lower(?2))>0
+                OR instr(lower(k.prefix),lower(?3))>0)",
+    )
+    .bind(user)
+    .bind(search)
+    .bind(search.trim_end_matches('…'))
+    .fetch_one(db)
+    .await?)
 }
 
 pub async fn override_teams_page(db: &Db, model: i64, q: &PageQuery) -> Result<Page<TeamRow>> {
@@ -1465,6 +1551,8 @@ pub struct Suggestion {
 pub struct ControlChoice {
     pub name: String,
     pub subscription: bool,
+    /// A sign-in Provider that is not a subscription. It also needs access.
+    pub oauth: bool,
 }
 
 impl ControlChoice {
@@ -1477,11 +1565,11 @@ impl ControlChoice {
 pub async fn small_choices(db: &Db, kind: &str) -> Result<Option<Vec<ControlChoice>>> {
     let sql = match kind {
         "providers" => {
-            "SELECT name,auth IN ('chatgpt','claude','codex','github_copilot','qwen_code','kimi_code','gemini_cli') AS subscription FROM providers ORDER BY name LIMIT 31"
+            "SELECT name,auth IN ('chatgpt','claude','codex','github_copilot','qwen_code','kimi_code','gemini_cli') AS subscription,auth IN ('hugging_face','entra','google_vertex') AS oauth FROM providers ORDER BY name LIMIT 31"
         }
-        "teams" => "SELECT name,0 AS subscription FROM teams ORDER BY name LIMIT 31",
-        "routes" => "SELECT name,0 AS subscription FROM routes ORDER BY name LIMIT 31",
-        "users" => "SELECT name,0 AS subscription FROM users ORDER BY name LIMIT 31",
+        "teams" => "SELECT name,0 AS subscription,0 AS oauth FROM teams ORDER BY name LIMIT 31",
+        "routes" => "SELECT name,0 AS subscription,0 AS oauth FROM routes ORDER BY name LIMIT 31",
+        "users" => "SELECT name,0 AS subscription,0 AS oauth FROM users ORDER BY name LIMIT 31",
         _ => anyhow::bail!("unsupported control choices"),
     };
     let choices: Vec<ControlChoice> = sqlx::query_as(sql).fetch_all(db).await?;

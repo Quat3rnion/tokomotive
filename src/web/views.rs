@@ -140,6 +140,8 @@ pub struct Base {
     pub simple: bool,
     /// Show the navigation. False on login, Setup and logged-out errors.
     pub logged_in: bool,
+    /// The signed-in account. Empty when signed out.
+    pub username: String,
     /// One-time success message, shown in a `role="status"` box.
     pub flash: Option<String>,
     /// The Proxy base URL, for example `http://localhost:8080/v1`.
@@ -154,6 +156,7 @@ impl Base {
             viewer: ctx.role == "viewer",
             simple: st.settings().mode == "simple",
             logged_in: true,
+            username: ctx.username,
             flash: ctx.flash,
             proxy_url: ctx.proxy_url,
         }
@@ -167,6 +170,7 @@ impl Base {
             viewer: ctx.role == "viewer",
             simple: false,
             logged_in: ctx.session,
+            username: ctx.username,
             flash: ctx.flash,
             proxy_url: ctx.proxy_url,
         }
@@ -814,7 +818,9 @@ pub struct BudgetView {
     pub period: String,
     pub window: String,
     pub days: i64,
-    pub summary: String,
+    /// "$0.78 of $5.00, rolling 7 days" or "$1.73 spent, no Budget".
+    pub line: String,
+    /// "Resets at ..." for a calendar window with an end, else empty.
     pub resets: String,
     pub used: String,
     pub over: bool,
@@ -827,7 +833,7 @@ impl BudgetView {
         let b = crate::budgets::current(&st.db, subject, crate::db::now_s()).await?;
         Ok(Self {
             amount: b.limit.map(crate::pricing::fmt_rate).unwrap_or_default(),
-            period: b.period,
+            period: b.period.clone(),
             window: match b.window {
                 crate::budgets::Window::Calendar => "calendar",
                 crate::budgets::Window::Rolling(_) => "rolling",
@@ -841,19 +847,28 @@ impl BudgetView {
                 _ => "-".into(),
             },
             over: b.limit.is_some_and(|limit| b.spent >= limit),
-            summary: format!(
-                "{} / {}",
-                money(b.spent),
-                b.limit.map(money).unwrap_or_else(|| "No Budget".into())
-            ),
-            resets: match b.window {
-                crate::budgets::Window::Rolling(days) => format!("rolling {days} days"),
-                crate::budgets::Window::Calendar => b
-                    .end
-                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                    .map(|t| format!("Resets at {}", t.format("%Y-%m-%d %H:%M UTC")))
-                    .unwrap_or_else(|| "Never (lifetime)".into()),
+            line: match b.limit {
+                Some(limit) => format!(
+                    "{} of {}, {}",
+                    money(b.spent),
+                    money(limit),
+                    match b.window {
+                        crate::budgets::Window::Rolling(days) => format!("rolling {days} days"),
+                        crate::budgets::Window::Calendar if b.end.is_none() => "lifetime".into(),
+                        crate::budgets::Window::Calendar => b.period.clone(),
+                    }
+                ),
+                None => format!("{} spent, no Budget", money(b.spent)),
             },
+            resets: match b.window {
+                crate::budgets::Window::Rolling(_) => None,
+                crate::budgets::Window::Calendar => {
+                    b.end.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                }
+            }
+            .filter(|_| b.limit.is_some())
+            .map(|t| format!("Resets at {}", t.format("%Y-%m-%d %H:%M UTC")))
+            .unwrap_or_default(),
         })
     }
 }
@@ -865,9 +880,8 @@ pub struct UserView {
     pub name: String,
     pub team: String,
     pub disabled: bool,
-    pub used: String,
-    pub over: bool,
     pub keys: i64,
+    pub ledger_href: String,
     pub limits: String,
     pub rpm_limit: String,
     pub tpm_limit: String,
@@ -877,6 +891,8 @@ pub struct UserView {
 #[template(path = "users.html")]
 pub struct UsersPage {
     pub team_choices: Option<Vec<crate::db::ControlChoice>>,
+    /// The Team name when the list shows the Users of one Team.
+    pub filter_team: Option<String>,
     pub pager: crate::pagination::Pager,
     pub base: Base,
     pub users: Vec<UserView>,
@@ -893,12 +909,8 @@ impl UsersPage {
                 name: u.name.clone(),
                 team: u.team.clone().unwrap_or_else(|| "No Team".into()),
                 disabled: u.disabled,
-                used: match u.budget_micros {
-                    Some(b) if b > 0 => format!("{:.1}%", u.period_spend as f64 * 100.0 / b as f64),
-                    _ => "-".into(),
-                },
-                over: u.budget_micros.is_some_and(|b| u.period_spend >= b),
                 keys: u.keys,
+                ledger_href: filtered_ledger("user", &u.name),
                 limits: if u.rpm_limit.is_none() && u.tpm_limit.is_none() {
                     "Unlimited".into()
                 } else {
@@ -914,6 +926,7 @@ impl UsersPage {
             .collect();
         UsersPage {
             team_choices: None,
+            filter_team: None,
             pager: Default::default(),
             base,
             users,
@@ -971,6 +984,11 @@ pub struct KeyView {
     pub expires: String,
     pub expired: bool,
     pub provider_names: String,
+    /// Allowed Providers that no longer exist.
+    pub unavailable: Vec<String>,
+    /// Allowed models as the editor's comma-separated value.
+    pub allowed: String,
+    pub user_disabled: bool,
     pub id: i64,
     pub user: String,
     pub prefix: String,
@@ -1000,14 +1018,26 @@ pub struct KeysPage {
     pub base: Base,
     pub keys: Vec<KeyView>,
     pub revoked: Vec<KeyView>,
-    pub new_key: Option<String>,
+    pub new_key: Option<NewKey>,
+    pub revoked_total: i64,
     /// The User name when the list shows the keys of one User.
     pub filter_user: Option<String>,
 }
 
 pub struct KeysData<'a> {
     pub keys: &'a [KeyRow],
-    pub new_key: Option<String>,
+    pub new_key: Option<NewKey>,
+}
+
+/// The one-time display of a new Virtual Key.
+pub struct NewKey {
+    pub secret: String,
+    pub user: String,
+    pub label: String,
+    /// An example request with the key in it.
+    pub example: String,
+    /// The list that the form was sent from.
+    pub done: String,
 }
 
 fn limit_text(v: Option<i64>) -> String {
@@ -1030,6 +1060,9 @@ impl KeysPage {
                 expires: String::new(),
                 expired: false,
                 provider_names: selected.join(", "),
+                unavailable: vec![],
+                allowed: String::new(),
+                user_disabled: k.user_disabled,
                 id: k.id,
                 user: k.user.clone(),
                 prefix: k.prefix.clone(),
@@ -1061,6 +1094,10 @@ impl KeysPage {
                 rpm_limit: k.rpm_limit.map(|v| v.to_string()).unwrap_or_default(),
                 tpm_limit: k.tpm_limit.map(|v| v.to_string()).unwrap_or_default(),
             };
+            let mut view = view;
+            if view.models != "All" {
+                view.allowed = view.models.clone();
+            }
             if k.revoked_at.is_some() {
                 revoked.push(view);
             } else {
@@ -1078,6 +1115,7 @@ impl KeysPage {
             keys,
             revoked,
             new_key: d.new_key,
+            revoked_total: 0,
             filter_user: None,
         }
     }
@@ -1100,6 +1138,8 @@ pub struct RatesView {
     pub image_output: String,
     pub tiers: String,
     pub tier_count: usize,
+    /// The Context Tiers in words, for the card history.
+    pub tier_lines: Vec<String>,
     has_image: bool,
 }
 
@@ -1153,6 +1193,17 @@ impl RatesView {
                 .collect::<Vec<_>>()
                 .join("\n"),
             tier_count: c.tiers.len(),
+            tier_lines: c
+                .tiers
+                .iter()
+                .map(|t| {
+                    format!(
+                        "Above {} input tokens: {}",
+                        int(t.above_input_tokens),
+                        rates_line(&t.rates)
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -1200,15 +1251,34 @@ fn describe_price(spec: Option<&PriceSpec>, default_bp: i64) -> String {
     }
 }
 
-/// "Input 0.12, Output 0.60" for the base rates.
+/// "Input 0.12, Output 0.60", then every other billable class that is not 0.
 fn rates_line(r: &Rates) -> String {
-    format!("Input {}, Output {}", fmt_rate(r.input), fmt_rate(r.output))
+    let mut out = format!("Input {}, Output {}", fmt_rate(r.input), fmt_rate(r.output));
+    for (label, rate) in [
+        ("Cache read", r.cache_read),
+        ("Cache write 5m", r.cache_write_5m),
+        ("Cache write 1h", r.cache_write_1h),
+        ("Image input", r.image_input),
+        ("Image output", r.image_output),
+        ("Service units", r.service_units),
+    ] {
+        if rate != 0 {
+            out.push_str(&format!(", {label} {}", fmt_rate(rate)));
+        }
+    }
+    out
+}
+
+/// The Ledger with one filter.
+fn filtered_ledger(key: &str, value: &str) -> String {
+    crate::pagination::link("/admin/ledger", &[(key, Some(value.into()))])
 }
 
 pub struct ModelView {
     pub id: i64,
     pub name: String,
     pub provider: String,
+    pub provider_href: String,
     pub aliases: String,
     pub cost: Option<RatesView>,
     /// A short tag: "+20% default", "+25%" or "Explicit rates".
@@ -1224,6 +1294,8 @@ pub struct ModelsPage {
     pub provider_choices: Option<Vec<crate::db::ControlChoice>>,
     /// The Provider that "Add a Model" preselects (`?provider=`).
     pub new_provider: String,
+    /// The Team name when the list shows the Models with its override.
+    pub filter_team: Option<String>,
     pub pager: crate::pagination::Pager,
     pub base: Base,
     pub models: Vec<ModelView>,
@@ -1243,6 +1315,7 @@ impl ModelsPage {
         ModelsPage {
             provider_choices: None,
             new_provider: String::new(),
+            filter_team: None,
             pager: Default::default(),
             base,
             models: models
@@ -1253,6 +1326,14 @@ impl ModelsPage {
                         id: m.id,
                         name: m.name.clone(),
                         provider: m.provider.clone(),
+                        provider_href: format!(
+                            "{}#p-{}",
+                            crate::pagination::link(
+                                "/admin/providers",
+                                &[("q", Some(m.provider.clone()))]
+                            ),
+                            m.provider
+                        ),
                         aliases: m.aliases.join(", "),
                         cost: m.cost.as_ref().map(|(_, c)| RatesView::new(c)),
                         price_tag: match price {
@@ -1310,6 +1391,7 @@ pub struct ModelPage {
     pub id: i64,
     pub name: String,
     pub aliases: String,
+    pub ledger_href: String,
     /// The current Cost Card, or an empty form when there is none.
     pub cost: RatesView,
     pub has_cost: bool,
@@ -1416,6 +1498,7 @@ impl ModelPage {
             id: m.id,
             name: m.name.clone(),
             aliases: m.aliases.join(", "),
+            ledger_href: filtered_ledger("model", &m.name),
             cost: cost.map(RatesView::new).unwrap_or_default(),
             has_cost: cost.is_some(),
             price_mode,
