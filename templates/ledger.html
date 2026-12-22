@@ -15,35 +15,46 @@
   </nav>
 </div>
 <p class="muted">Each Ledger Entry is one request. Newest first, {{ page_size }} per page. Times are UTC.</p>
-<div class="row" aria-label="Live Ledger controls">
+{% if let Some(first) = first_page %}
+<p class="muted">Live works on the first page. <a href="{{ first }}">Go to the first page</a></p>
+{% else %}
+<div class="toolbar" aria-label="Live Ledger controls">
   <button type="button" id="ledger-live" class="ghost" aria-pressed="false">Live</button>
   <button type="button" id="ledger-pause" class="ghost" disabled>Pause</button>
   <span id="ledger-live-status" class="muted">Live off</span>
+  <button type="button" id="ledger-retry" class="ghost" hidden>Retry</button>
   <span id="ledger-live-announcement" class="vh" aria-live="polite" aria-atomic="true"></span>
 </div>
+{% endif %}
 {% if let Some(id) = detail_id %}
 <section class="panel" id="trace" aria-labelledby="trace-h">
 <h2 id="trace-h">Entry #{{ id }}: attempt timeline</h2>
+<p>{% if let Some(d) = detail %}<time datetime="{{ d.time.iso }}">{{ d.time.text }}</time>, User {{ d.user }}, Model {{ d.model }}, status {{ d.status }}.{% else %}No Ledger Entry has this number.{% endif %} <a href="{{ close_href }}">Close timeline</a></p>
 {% for a in attempts %}{% if let Some(name) = a.route_rule_name %}<p>Attempt {{ a.attempt_index }}. Rule: {{ name }} / {{ a.canary_side.as_deref().unwrap_or("primary") }}</p>{% endif %}{% endfor %}
 {% for a in attempts %}{% if let Some(score) = a.adaptive_score %}<p>Attempt {{ a.attempt_index }}. Adaptive score: {{ score }}. Exploration: {% if a.adaptive_exploration.unwrap_or(false) %}Yes{% else %}No{% endif %}.</p>{% endif %}{% endfor %}
 <div class="scroll"><table><thead><tr><th>Attempt</th><th>Route / Deployment</th><th>Provider / Key</th><th>Status</th><th>Error class / skip reason</th><th>Latency</th><th>TTFT</th></tr></thead><tbody>
 {% for a in attempts %}<tr><td>{{ a.attempt_index }}</td><td>{{ a.route }} / {{ a.deployment }}</td><td>{{ a.provider }}{% if let Some(k) = a.provider_key %} / Key {{ k + 1 }}{% endif %}{% if let Some(k) = a.key_last4 %} (...{{ k }}){% endif %}</td><td>{% if let Some(s) = a.status %}{{ s }}{% else if !a.skip_reason.is_empty() %}Skipped{% else %}No response{% endif %}</td><td>{{ a.error_class }}{% if !a.skip_reason.is_empty() %} / {{ a.skip_reason }}{% endif %}</td><td>{{ a.latency_ms }} ms</td><td>{% if let Some(t) = a.ttft_ms %}{{ t }} ms{% else %}-{% endif %}</td></tr>{% else %}<tr><td colspan="7">No attempt records.</td></tr>{% endfor %}
 </tbody></table></div>
-{% if let Some(b) = bodies %}<h3>Captured bodies (Owner and Admin only)</h3><p>Secrets are redacted. Content can still contain personal data.</p><h4>Request{% if b.request_truncated %} (truncated){% endif %}</h4><pre>{{ b.request }}</pre><h4>Response{% if b.response_truncated %} (truncated){% endif %}</h4><pre>{{ b.response }}</pre>{% else if !base.viewer %}<p>No captured bodies.</p>{% endif %}
+{% if let Some(b) = bodies %}<h3>Captured bodies (Owner and Admin only)</h3><p>Secrets are redacted. Content can still contain personal data.</p><h4>Request{% if b.request_truncated %} (truncated){% endif %}</h4><button type="button" class="ghost" data-copy="{{ b.request }}" aria-label="Copy the request body">Copy</button><pre class="code wrap">{{ b.request }}</pre><h4>Response{% if b.response_truncated %} (truncated){% endif %}</h4><button type="button" class="ghost" data-copy="{{ b.response }}" aria-label="Copy the response body">Copy</button><pre class="code wrap">{{ b.response }}</pre>{% else if !base.viewer %}<p>No captured bodies.</p>{% endif %}
 </section>
 {% endif %}
 
 {% if !base.simple && filter == "unpriced" %}
 <section class="panel" aria-labelledby="reprice-h">
-  <h2 id="reprice-h">Price Unpriced Entries</h2>
+  <h2 id="reprice-h">{% if base.viewer %}Unpriced Models{% else %}Price Unpriced Entries{% endif %}</h2>
   {% if !unpriced_models.is_empty() %}<p>Models with no Cost Card: {{ unpriced_models.join(", ") }}.</p>{% endif %}
+  {% if !ready_models.is_empty() %}<p>Models ready to price: {{ ready_models.join(", ") }}.</p>{% endif %}
+  {% if !base.viewer %}
   <p class="muted">Add each Model with a Cost Card on the <a href="/admin/models">Models</a> page. Then price these entries with the current cards.</p>
-  <form method="post" action="/admin/reprice"><button>Price Unpriced Entries</button></form>
+  <p class="hint">This prices every Unpriced Entry in the Ledger. Filters do not apply.</p>
+  <form method="post" action="/admin/reprice" data-confirm="Price all Unpriced Entries in the Ledger with the current cards? Filters do not apply."><button>Price all Unpriced Entries</button></form>
+  {% endif %}
 </section>
 {% endif %}
 
 <form method="get" action="/admin/ledger" class="panel ledger-filters" aria-label="Filter the Ledger">
   {% if filter != "all" %}<input type="hidden" name="filter" value="{{ filter }}">{% endif %}
+  {% if let Some(limit) = filters.limit %}<input type="hidden" name="limit" value="{{ limit }}">{% endif %}
   <div class="row">
     <div class="field"><label for="lf-user">User</label>{% call picker::entity("lf-user", "user", filters.user.as_str(), "users", filters.user_choices, "All Users", false) %}</div>
     <div class="field"><label for="lf-provider">Provider</label>{% call picker::entity("lf-provider", "provider", filters.provider.as_str(), "providers", filters.provider_choices, "All Providers", false) %}</div>
@@ -55,8 +66,9 @@
     <div class="field"><label for="lf-class">Attempt error class</label><input id="lf-class" name="error_class" value="{{ filters.error_class }}" placeholder="credentials_invalid"></div>
     <div class="field"><label for="lf-key">Provider Key number</label><input id="lf-key" name="provider_key" type="number" min="1" value="{{ filters.provider_key }}"></div>
     <div class="field"><label for="lf-retries">Retries</label><select id="lf-retries" name="has_retries"><option value="">All</option><option value="true"{% if filters.has_retries == "true" %} selected{% endif %}>Has retries</option><option value="false"{% if filters.has_retries == "false" %} selected{% endif %}>No retries</option></select></div>
-    <div class="row"><button>Apply filters</button>{% if filters.active %}<a class="pad" href="{% if filter == "all" %}/admin/ledger{% else %}/admin/ledger?filter={{ filter }}{% endif %}">Clear filters</a>{% endif %}</div>
+    <div class="row"><button>Apply filters</button>{% if filters.active %}<a class="pad" href="{{ clear_href }}">Clear filters</a>{% endif %}</div>
   </div>
+  <p class="row">{% for (label, href) in ranges.iter() %}<a href="{{ href }}">{{ label }}</a>{% endfor %}<a href="{{ export_href }}">Export CSV</a><span class="muted">The export has these filters and at most 10,000 rows, newest first.</span></p>
   {% if let Some(e) = error %}<div class="form-error" role="alert"><p>{{ e }}</p></div>{% endif %}
 </form>
 
@@ -67,7 +79,7 @@
   {% for r in rows %}
   {% include "ledger_row.html" %}
   {% else %}
-  <tr><td colspan="{{ self.columns() }}" class="empty">{% if filters.active || filter != "all" %}No entries match these filters. <a href="/admin/ledger">Show all entries</a>{% else %}No Ledger Entries yet. The Proxy adds one for each request that a client sends with a Virtual Key. <a href="/admin/keys">Go to Virtual Keys</a>{% endif %}</td></tr>
+  <tr><td colspan="{{ self.columns() }}" class="empty">{% if filters.active || filter != "all" %}No Ledger Entries match these filters. <a href="{{ all_href }}">Clear filters</a>{% else %}No Ledger Entries yet. The Proxy adds one for each request that a client sends with a Virtual Key. <a href="/admin/keys">Go to Virtual Keys</a>{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -79,16 +91,20 @@
 (() => {
   const toggle = document.getElementById('ledger-live');
   const pause = document.getElementById('ledger-pause');
+  const retry = document.getElementById('ledger-retry');
   const status = document.getElementById('ledger-live-status');
   const announcement = document.getElementById('ledger-live-announcement');
   const rows = document.getElementById('ledger-rows');
+  // Older pages have no Live controls.
   if (!toggle || !rows) { return; }
-  let enabled = false, paused = false, source = null, cursor = rows.dataset.liveCursor, count = 0, announced = 0;
+  const columns = rows.closest('table').tHead.rows[0].cells.length;
+  let enabled = false, paused = false, stopped = false, source = null, cursor = rows.dataset.liveCursor, count = 0, announced = 0;
   try { enabled = localStorage.getItem('tokomotive-ledger-live') === 'true'; } catch (_) {}
   const update = text => {
     toggle.setAttribute('aria-pressed', String(enabled));
     pause.disabled = !enabled;
     pause.textContent = paused ? 'Resume' : 'Pause';
+    retry.hidden = !stopped;
     status.textContent = text || (!enabled ? 'Live off' : paused ? `Paused, ${count} new` : `Live, ${count} new`);
   };
   const close = () => { if (source) { source.close(); source = null; } };
@@ -99,40 +115,95 @@
     url.hash = '';
     location.replace(url);
   };
+  const detailsOf = entry => document.getElementById('d' + entry.id.slice(1));
+  // The row fragment of one event, or nothing when this tab must not use it.
+  const read = (active, e) => {
+    if (source !== active || !enabled || paused) { return null; }
+    cursor = e.lastEventId;
+    // The authenticated server renders the same escaped row fragment as this page.
+    const fragment = document.createElement('tbody');
+    fragment.innerHTML = e.data;
+    const entry = fragment.querySelector('tr[id^="e"]');
+    if (!entry) { return null; }
+    // Simple Mode and Full Mode have different columns: render the page again.
+    if (entry.cells.length !== columns) { close(); location.reload(); return null; }
+    return { fragment, entry, details: fragment.querySelector('[data-collapse]') };
+  };
+  // After an eviction, the older page starts after the last row that stays.
+  const repage = (shown, evicted) => {
+    let pager = document.querySelector('main nav.pager');
+    if (!pager) {
+      if (!evicted) { return; }
+      pager = document.createElement('nav');
+      pager.className = 'pager';
+      pager.setAttribute('aria-label', 'Ledger pages');
+      pager.innerHTML = '<span class="muted"></span>';
+      rows.closest('.panel').after(pager);
+    }
+    pager.querySelector('span').textContent = `Showing ${shown.length}`;
+    if (!evicted) { return; }
+    let next = pager.querySelector('[rel="next"]');
+    if (!next) {
+      next = document.createElement('a');
+      next.rel = 'next';
+      next.textContent = 'Next';
+      pager.append(next);
+    }
+    const url = new URL(location.href);
+    ['after', 'entry', 'cursor'].forEach(k => url.searchParams.delete(k));
+    url.searchParams.set('before', shown[shown.length - 1].id.slice(1));
+    next.href = url.pathname + url.search;
+  };
   const connect = () => {
     close();
+    stopped = false;
     if (!enabled || paused) { update(); return; }
     if (!window.EventSource) { update('Live is not available in this browser.'); return; }
     const url = new URL('/admin/ledger/live', location.href);
     url.search = location.search;
-    ['before', 'after', 'entry', 'limit', 'cursor'].forEach(k => url.searchParams.delete(k));
+    ['before', 'after', 'entry', 'cursor'].forEach(k => url.searchParams.delete(k));
     if (cursor) { url.searchParams.set('cursor', cursor); }
     const active = new EventSource(url);
     source = active;
     update('Reconnecting');
     active.onopen = () => { if (source === active) { update(); } };
-    active.onerror = () => { if (source === active) { update('Reconnecting'); } };
+    active.onerror = () => {
+      if (source !== active) { return; }
+      // A closed source does not retry: too many Live tabs or no session.
+      if (active.readyState !== EventSource.CLOSED) { update('Reconnecting'); return; }
+      close();
+      stopped = true;
+      update('Live stopped. Close other Live tabs or log in again, then select Retry.');
+    };
     active.addEventListener('ledger', e => {
-      if (source !== active || !enabled || paused) { return; }
-      cursor = e.lastEventId;
-      // The authenticated server renders the same escaped row fragment as this page.
-      const fragment = document.createElement('tbody');
-      fragment.innerHTML = e.data;
-      const entry = fragment.querySelector('tr[id^="e"]');
-      if (!entry || document.getElementById(entry.id)) { return; }
-      fragment.querySelectorAll('[data-collapse]').forEach(el => { el.hidden = true; });
+      const row = read(active, e);
+      if (!row || document.getElementById(row.entry.id)) { return; }
+      row.details.hidden = true;
       rows.querySelectorAll('.empty').forEach(el => el.closest('tr').remove());
-      entry.classList.add('live-new');
-      setTimeout(() => entry.classList.remove('live-new'), 2000);
-      rows.prepend(...fragment.children);
-      const entries = rows.querySelectorAll('tr[id^="e"]');
-      Array.from(entries).slice(200).forEach(el => {
-        const details = document.getElementById('d' + el.id.slice(1));
-        if (details) { details.remove(); }
+      row.entry.classList.add('live-new');
+      setTimeout(() => row.entry.classList.remove('live-new'), 2000);
+      rows.prepend(...row.fragment.children);
+      const entries = Array.from(rows.querySelectorAll('tr[id^="e"]'));
+      entries.slice(200).forEach(el => {
+        detailsOf(el)?.remove();
         el.remove();
       });
+      repage(entries.slice(0, 200), entries.length > 200);
       count += 1;
       update();
+    });
+    // Hook, guardrail and capture flags come after the entry.
+    active.addEventListener('update', e => {
+      const row = read(active, e);
+      const old = row && document.getElementById(row.entry.id);
+      if (!old) { return; }
+      const details = detailsOf(old);
+      row.details.hidden = details.hidden;
+      row.entry.querySelector('[data-toggle]').setAttribute('aria-expanded', String(!details.hidden));
+      const focused = old.contains(document.activeElement) || details.contains(document.activeElement);
+      old.replaceWith(row.entry);
+      details.replaceWith(row.details);
+      if (focused) { row.entry.querySelector('[data-toggle]').focus({ preventScroll: true }); }
     });
     active.addEventListener('gap', firstPage);
     active.addEventListener('lagged', firstPage);
@@ -144,14 +215,23 @@
     connect();
   });
   pause.addEventListener('click', () => { paused = !paused; connect(); });
+  retry.addEventListener('click', connect);
   // The visible count can change on each entry; assistive speech is rate-limited.
-  const announcements = setInterval(() => {
-    if (enabled && count !== announced) {
-      announcement.textContent = `${count} new Ledger Entries.`;
-      announced = count;
-    }
-  }, 10000);
-  window.addEventListener('pagehide', () => { close(); clearInterval(announcements); }, { once: true });
+  let announcements;
+  const announce = () => {
+    clearInterval(announcements);
+    announcements = setInterval(() => {
+      if (enabled && count !== announced) {
+        announcement.textContent = `${count} new Ledger Entries.`;
+        announced = count;
+      }
+    }, 10000);
+  };
+  const stop = () => { close(); clearInterval(announcements); };
+  window.addEventListener('pagehide', stop);
+  // A page from the back-forward cache keeps its script, not its stream.
+  window.addEventListener('pageshow', e => { if (e.persisted) { announce(); connect(); } });
+  announce();
   connect();
 })();
 </script>

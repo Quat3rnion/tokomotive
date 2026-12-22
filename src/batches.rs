@@ -1132,7 +1132,8 @@ async fn account(st: &AppState, o: &Object, value: &Value) -> Result<(), ApiErro
             latency_ms: 0,
             ttft_ms: None,
             client_aborted: false,
-            provider_key: Some(o.provider_key),
+            // Proxy objects count Provider Keys from 1, the Ledger from 0.
+            provider_key: Some(o.provider_key - 1),
             attempts: 1,
             session_affinity: None,
         });

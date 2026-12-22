@@ -114,6 +114,7 @@ pub fn router(st: AppState) -> Router<AppState> {
         .route("/admin/settings/markup", post(set_settings))
         .route("/admin/ledger", get(ledger))
         .route("/admin/ledger/live", get(live::watch))
+        .route("/admin/ledger.csv", get(ledger_csv))
         .route("/admin/usage", get(usage))
         .route("/admin/search/models", get(search_models))
         .route("/admin/search/{kind}", get(pickers::search))
@@ -3414,12 +3415,62 @@ async fn ledger(
         shown: rows.len(),
         ..Default::default()
     };
+    let detail = match q.entry {
+        Some(id) => tryr!(db::ledger_entry(&st.db, id).await),
+        None => None,
+    };
     let labels = tryr!(settings::key_labels(&st, &rows).await);
     let key_label = |provider: &str, index: i64| labels.get(&(provider.to_owned(), index)).cloned();
-    let unpriced_models = if filter == LedgerFilter::Unpriced {
+    let unpriced = if filter == LedgerFilter::Unpriced {
         tryr!(db::unpriced_models(&st.db).await)
     } else {
         vec![]
+    };
+    // The flag is from the time of the request: ask the current catalog.
+    let catalog = st.catalog();
+    let (unpriced_models, ready_models) = unpriced
+        .into_iter()
+        .partition(|m| catalog.quote(Some(m), None, &Default::default()).unpriced);
+    let uri = uri.to_string();
+    let here = |changes: &[(&str, Option<String>)]| crate::pagination::link(&uri, changes);
+    let older_or_newer = q.after.is_some() || some_text(&q.before).is_some();
+    let first_page =
+        older_or_newer.then(|| here(&[("before", None), ("after", None), ("entry", None)]));
+    let today = chrono::Utc::now().date_naive();
+    let ranges = [("Today", 0), ("7 days", 6), ("30 days", 29)]
+        .into_iter()
+        .map(|(label, days)| {
+            let from = today - chrono::Days::new(days);
+            let href = here(&[
+                ("before", None),
+                ("after", None),
+                ("entry", None),
+                ("from", Some(from.to_string())),
+                ("to", Some(today.to_string())),
+            ]);
+            (label, href)
+        })
+        .collect();
+    let custom_limit = q.limit.map(|_| limit);
+    let page_size = custom_limit.map(|l| l.to_string());
+    let without_filters = |tab: &str| {
+        crate::pagination::link(
+            "/admin/ledger",
+            &[
+                ("filter", (tab != "all").then(|| tab.to_owned())),
+                ("limit", page_size.clone()),
+            ],
+        )
+    };
+    let export_href = crate::pagination::link(&q.link(name, None), &[("limit", None)]).replacen(
+        "/admin/ledger",
+        "/admin/ledger.csv",
+        1,
+    );
+    let view = |r: &db::LedgerRow| {
+        let mut v = LedgerView::build(r, &key_label);
+        v.link_from(&uri);
+        v
     };
     let filters = LedgerFilterView {
         rule: q.rule.clone().unwrap_or_default(),
@@ -3444,6 +3495,7 @@ async fn ledger(
             || query.model.is_some()
             || some_text(&q.from).is_some()
             || some_text(&q.to).is_some(),
+        limit: custom_limit,
     };
     render(LedgerPage {
         live_cursor,
@@ -3461,10 +3513,15 @@ async fn ledger(
             None
         },
         pager,
-        rows: rows
-            .iter()
-            .map(|r| LedgerView::build(r, &key_label))
-            .collect(),
+        rows: rows.iter().map(view).collect(),
+        detail: detail.as_ref().map(view),
+        close_href: here(&[("entry", None)]),
+        first_page,
+        ranges,
+        export_href,
+        all_href: without_filters("all"),
+        clear_href: without_filters(name),
+        ready_models,
         filter: name,
         filters,
         tab_all: q.link("all", None),
@@ -3476,6 +3533,123 @@ async fn ledger(
         unpriced_models,
         base,
     })
+}
+
+/// The most rows that one CSV export holds.
+const CSV_ROWS: usize = 10_000;
+
+/// A CSV field. Clients choose some texts, so a spreadsheet must not read one
+/// as a formula.
+fn csv_text(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_owned()
+    };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// Exact US dollars for a spreadsheet: six decimals, no symbol.
+fn csv_usd(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let m = micros.unsigned_abs();
+    format!("{sign}{}.{:06}", m / 1_000_000, m % 1_000_000)
+}
+
+fn csv_flags(r: &db::LedgerRow, simple: bool) -> String {
+    let mut flags = Vec::new();
+    if !r.hook_summary.is_empty() {
+        flags.push(r.hook_summary.clone());
+    }
+    if !r.guardrail_rules.is_empty() {
+        flags.push(format!("guardrail: {}", r.guardrail_rules));
+    }
+    for (set, flag) in [
+        (r.semantic_cache_hit, "semantic_cache_hit"),
+        (r.cache_hit && !r.semantic_cache_hit, "cache hit"),
+        (r.semantic_cache_embed, "semantic_cache_embed"),
+        (r.captured, "captured"),
+        (r.streamed, "stream"),
+        (r.unpriced && !simple, "unpriced"),
+        (r.estimated && !simple, "estimated"),
+        (r.client_aborted, "client aborted"),
+    ] {
+        if set {
+            flags.push(flag.into());
+        }
+    }
+    flags.join("; ")
+}
+
+/// The filtered Ledger as CSV, newest first. It ignores the page.
+async fn ledger_csv(_: Admin, State(st): State<AppState>, Query(q): Query<LedgerQ>) -> Response {
+    let simple = st.settings().mode == "simple";
+    let (mut query, _, error) = match ledger_query(&st, &q, simple).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(error) = error {
+        // An ignored value would export more than the Operator asked for.
+        return page_error(StatusCode::BAD_REQUEST, &error);
+    }
+    (query.before_id, query.after_id, query.limit) = (None, None, 200);
+    let money = if simple {
+        ""
+    } else {
+        "Price (USD),Cost (USD),"
+    };
+    let mut out = format!(
+        "Entry,Time (UTC),User,Virtual Key,Model,Provider,Status,Flags,Tokens in,Tokens out,{money}Latency (ms)\r\n"
+    );
+    let mut count = 0;
+    while count < CSV_ROWS {
+        query.limit = 200.min((CSV_ROWS - count) as i64);
+        let rows = tryr!(db::ledger_window(&st.db, &query).await);
+        for r in &rows {
+            let time = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default();
+            let model = r.model.as_deref().or(r.requested_model.as_deref());
+            let money = if simple {
+                String::new()
+            } else {
+                format!("{},{},", csv_usd(r.price_micros), csv_usd(r.cost_micros))
+            };
+            out.push_str(&format!(
+                "{},{time},{},{},{},{},{},{},{},{},{money}{}\r\n",
+                r.id,
+                csv_text(&r.user),
+                csv_text(&r.key_label),
+                csv_text(model.unwrap_or_default()),
+                csv_text(&r.provider),
+                r.status,
+                csv_text(&csv_flags(r, simple)),
+                r.input,
+                r.output,
+                r.latency_ms,
+            ));
+        }
+        count += rows.len();
+        match rows.last() {
+            Some(last) if rows.len() as i64 == query.limit => query.before_id = Some(last.id),
+            _ => break,
+        }
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ledger.csv\"",
+            ),
+        ],
+        out,
+    )
+        .into_response()
 }
 
 async fn reprice(_: Admin, State(st): State<AppState>) -> Response {

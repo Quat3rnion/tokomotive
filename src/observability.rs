@@ -353,6 +353,19 @@ impl RequestTrace {
         if self.capture.is_some() {
             metrics::counter!("tokomotive_captured_bodies_total").increment(2);
         }
+        // The Live row was published before the hook, guardrail and capture
+        // writes. The diagnostics write is the last one.
+        let filters = self
+            .attempts
+            .iter()
+            .map(|a| crate::ledger_live::AttemptFilter {
+                error_class: a.error_class.clone(),
+                provider_key: a.provider_key,
+            })
+            .collect();
+        if let Err(e) = crate::ledger_live::republish(db, id, filters).await {
+            tracing::warn!(error=%e, "Live Ledger update failed");
+        }
         Ok(())
     }
 }

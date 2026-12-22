@@ -1217,6 +1217,12 @@ pub struct LedgerRow {
     pub provider_key: Option<i64>,
     pub attempts: i64,
     pub session_affinity: Option<String>,
+    /// The recorded end of the Provider Key that served the request.
+    #[serde(skip_serializing)]
+    pub key_last4: Option<String>,
+    /// The hook request id, when a hook ran for the request.
+    #[serde(skip_serializing)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1294,7 +1300,7 @@ pub async fn ledger_page(db: &Db, q: &LedgerQuery) -> Result<Vec<LedgerRow>> {
 pub(crate) const LEDGER_SELECT: &str = "SELECT COALESCE((SELECT group_concat(label, ', ') FROM (SELECT DISTINCT CASE WHEN outcome='modified' THEN 'modified by hook '||hook WHEN outcome LIKE 'rejected%' THEN 'rejected by hook '||hook ELSE hook||': '||outcome END AS label FROM hook_calls WHERE ledger_id=l.id AND stage!='event' ORDER BY id)), '') AS hook_summary, l.user_id, (SELECT label FROM virtual_keys k WHERE k.id=l.key_id) AS key_label, COALESCE((SELECT rule_names FROM guardrail_events g WHERE g.ledger_id=l.id),'') AS guardrail_rules, EXISTS(SELECT 1 FROM captured_bodies c WHERE c.ledger_id=l.id) AS captured, l.id, l.ts_ms, u.name AS user, l.provider, l.endpoint, l.requested_model, l.model, l.status, l.streamed,
             l.input, l.output, l.cache_read, l.cache_write_5m, l.cache_write_1h, l.cost_micros, l.price_micros,
             l.unpriced, l.estimated, l.latency_ms, l.ttft_ms, l.client_aborted,
-            l.image_input, l.image_output, l.service_units, l.provider_key, l.attempts, l.reported_cost_micros, l.session_affinity, l.cache_hit, l.semantic_cache_hit, l.semantic_cache_embed, l.route_rule,l.route_rule_name,l.canary_side
+            l.image_input, l.image_output, l.service_units, l.provider_key, l.attempts, l.reported_cost_micros, l.session_affinity, l.cache_hit, l.semantic_cache_hit, l.semantic_cache_embed, l.route_rule,l.route_rule_name,l.canary_side, (SELECT key_last4 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider=l.provider AND a.provider_key=l.provider_key AND a.skip_reason='' ORDER BY a.attempt_index DESC LIMIT 1) AS key_last4, (SELECT request_id FROM hook_calls WHERE ledger_id=l.id ORDER BY id LIMIT 1) AS request_id
          FROM ledger l JOIN users u ON u.id = l.user_id WHERE l.id > 0";
 
 /// One extra row is private lookahead, never rendered or returned in an API list.
@@ -1324,7 +1330,10 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
         b.push(" AND EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.error_class=").push_bind(v.clone()).push(")");
     }
     if let Some(v) = q.provider_key {
-        b.push(" AND EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider_key=").push_bind(v).push(")");
+        // Batch and spooled entries have no attempt rows: use the recorded key.
+        b.push(" AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id AND a.provider_key=").push_bind(v)
+            .push(") OR (l.provider_key=").push_bind(v)
+            .push(" AND NOT EXISTS(SELECT 1 FROM request_attempts a WHERE a.ledger_id=l.id)))");
     }
     if let Some(v) = q.has_retries {
         b.push(if v {
@@ -1364,6 +1373,14 @@ pub(crate) async fn ledger_window(db: &Db, q: &LedgerQuery) -> Result<Vec<Ledger
     })
     .push_bind(q.limit.clamp(1, 201));
     Ok(b.build_query_as().fetch_all(db).await?)
+}
+
+/// One Ledger Entry by its number.
+pub(crate) async fn ledger_entry(db: &Db, id: i64) -> Result<Option<LedgerRow>> {
+    Ok(sqlx::query_as(&format!("{LEDGER_SELECT} AND l.id=?"))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
 }
 
 /// The Model names of Unpriced Entries, most frequent first.
