@@ -974,3 +974,43 @@ async fn the_hooks_page_gives_an_overview_and_says_that_an_unattached_hook_does_
         assert!(page.contains(text), "{text}");
     }
 }
+
+// LIMIT-01: a move to a Team must not combine more rules than the Proxy accepts.
+#[tokio::test]
+async fn a_user_cannot_move_to_a_team_that_exceeds_the_rule_limit() {
+    let a = app().await;
+    let attach = |id: i64| format!("/admin/guardrails/{id}/attach");
+    let key = a
+        .count("SELECT id FROM virtual_keys LIMIT 1")
+        .await
+        .to_string();
+    for i in 0..4 {
+        let id = a
+            .set(&format!("k{i}"), &rules_json(&format!("k{i}-"), 64))
+            .await;
+        assert_eq!(a.post(&attach(id), &[("key_id", &key)]).await.0, 200);
+    }
+    a.exec("INSERT INTO teams(name,created_at) VALUES('crowded',0)")
+        .await;
+    let one = a.set("team-set", &rules_json("t-", 1)).await;
+    let (status, body) = a.post(&attach(one), &[("team_name", "crowded")]).await;
+    assert_eq!(status, 200, "{body}");
+    let user = a.count("SELECT id FROM users WHERE name='alice'").await;
+    let (status, body) = a
+        .post(
+            &format!("/admin/users/{user}"),
+            &[
+                ("name", "alice"),
+                ("team_name", "crowded"),
+                ("rendered_mode", "simple"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("256"), "{body}");
+    assert_eq!(
+        a.count("SELECT count(*) FROM users WHERE name='alice' AND team_id IS NULL")
+            .await,
+        1
+    );
+}

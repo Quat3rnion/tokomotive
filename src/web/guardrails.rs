@@ -888,13 +888,11 @@ async fn over_rule_limit(c: &mut sqlx::SqliteConnection, set_id: i64) -> anyhow:
 }
 
 /// The form error for `rule_limit_exceeded`.
-#[allow(dead_code)] // For the Users and Keys handlers.
 pub(crate) const RULE_LIMIT_MESSAGE: &str = "This change would apply more than 256 Guardrail rules to one request. Remove rules, or remove a rule set attachment on the Guardrails page.";
 
 /// True when a caller of Team `team_id` with Virtual Key `key_id` would
 /// combine more rules than the Proxy accepts, on any Route or without one.
 /// Call it in the transaction that changes the caller, before the commit.
-#[allow(dead_code)] // For the Users and Keys handlers.
 pub(crate) async fn rule_limit_exceeded(
     c: &mut sqlx::SqliteConnection,
     team_id: Option<i64>,

@@ -1733,6 +1733,22 @@ async fn update_user(
             .await
         );
     }
+    // The Team's rule sets now apply to each key of this User.
+    if team.is_some() {
+        let keys: Vec<i64> = tryr!(
+            sqlx::query_scalar(
+                "SELECT id FROM virtual_keys WHERE user_id=? AND revoked_at IS NULL"
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+        );
+        for key in keys {
+            if tryr!(guardrails::rule_limit_exceeded(&mut tx, team, Some(key)).await) {
+                return field_error("team_name", guardrails::RULE_LIMIT_MESSAGE);
+            }
+        }
+    }
     tryr!(tx.commit().await);
     let label = if name.is_empty() {
         "User saved.".to_owned()
