@@ -91,7 +91,7 @@ async fn user_rows_have_one_labelled_edit_form() {
     assert!(html.contains("aria-label=\"Save User maria.keller\""));
     assert!(html.contains(&format!("<label for=\"u{id}-budget\">Budget (USD)</label>")));
     assert!(html.contains(&format!("<label for=\"u{id}-team\">Team</label>")));
-    assert!(html.contains(&format!("href=\"/admin/keys?user={id}\"")));
+    assert!(html.contains(&format!("href=\"/admin/keys?user_id={id}\"")));
     // Name, Team, Budget, monthly and the limits change in one save.
     let r = a
         .post(
@@ -120,7 +120,7 @@ async fn user_rows_have_one_labelled_edit_form() {
     );
     let html = a.page("/admin/users").await;
     assert!(html.contains("$12.50"), "{html}");
-    assert!(html.contains("this month"));
+    assert!(html.contains("of $12.50, monthly"), "{html}");
 }
 
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn negative_budgets_and_limits_are_rejected_inline() {
     assert_eq!(u.len(), 1);
     assert_eq!(u[0].budget_micros, None);
     let html = a.page("/admin/users").await;
-    assert!(html.contains("type=\"number\" min=\"0\" step=\"0.01\""));
+    assert!(html.contains("type=\"number\" min=\"0\" step=\"any\""));
 }
 
 #[tokio::test]

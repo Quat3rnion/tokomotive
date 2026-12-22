@@ -135,7 +135,14 @@ impl Pager {
             .filter(|(k, _)| {
                 matches!(
                     k.as_ref(),
-                    "team" | "user" | "limit" | "range" | "group" | "sort" | "direction"
+                    "team"
+                        | "user"
+                        | "user_id"
+                        | "limit"
+                        | "range"
+                        | "group"
+                        | "sort"
+                        | "direction"
                 )
             })
             .take(20)

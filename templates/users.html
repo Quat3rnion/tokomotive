@@ -7,9 +7,11 @@
 <p class="muted">A User holds Virtual Keys. Usage is recorded per User.{% if !base.simple %} The Budget is a limit on Price: when the User reaches it, the Proxy refuses requests with HTTP 402.{% endif %}</p>
 {% include "search.html" %}
 
+{% if !base.viewer %}
 <section class="panel" aria-labelledby="add-user-h">
   <h2 id="add-user-h">Add a User</h2>
   <form method="post" action="/admin/users" class="stack">
+    <input type="hidden" name="rendered_mode" value="{% if base.simple %}simple{% else %}full{% endif %}">
     <div class="row">
       <div class="field"><label for="new-name">Name</label><input id="new-name" name="name" required autocomplete="off" spellcheck="false"></div>
       <div class="field"><label for="new-team">Team</label>{% call picker::entity("new-team", "team_name", "", "teams", team_choices, "No Team", false) %}</div>
@@ -31,29 +33,32 @@
     <button>Add user</button>
   </form>
 </section>
+{% endif %}
 
-<h2 id="users-h">All Users</h2>
+<h2 id="users-h">{% if let Some(t) = filter_team %}Users of Team {{ t }}{% elif !pager.search.is_empty() %}Matching Users{% else %}All Users{% endif %}</h2>
+{% if filter_team.is_some() %}<p><a href="/admin/users">Show the Users of all Teams</a></p>{% endif %}
 <div class="panel scroll">
 <table class="users cards-sm">
-  <thead><tr><th scope="col">Name</th><th scope="col">Team</th>{% if !base.simple %}<th scope="col">Budget</th><th scope="col" class="n">Spend</th><th scope="col" class="n">Used</th><th scope="col">Rate Limits</th>{% endif %}<th scope="col" class="n">Keys</th><th scope="col">Status</th><th scope="col"><span class="vh">Actions</span></th></tr></thead>
+  <thead><tr><th scope="col">Name</th><th scope="col">Team</th>{% if !base.simple %}<th scope="col">Budget</th><th scope="col" class="n">Used</th><th scope="col">Rate Limits</th>{% endif %}<th scope="col" class="n">Keys</th><th scope="col">Status</th><th scope="col"><span class="vh">Actions</span></th></tr></thead>
   <tbody>
   {% for u in users %}
   <tr id="u{{ u.id }}">
     <th scope="row"><span class="name">{{ u.name }}</span></th>
     <td data-label="Team">{{ u.team }}</td>
     {% if !base.simple %}
-    <td data-label="Budget" class="wrap">{% if u.budget_view.window == "calendar" %}{{ u.budget_view.period }}{% endif %} <span class="sub">{{ u.budget_view.resets }}</span></td>
-    <td data-label="Spend" class="n wrap">{{ u.budget_view.summary }} <span class="sub">spent in window / budget{% if u.budget_view.window == "calendar" && u.budget_view.period == "monthly" %} (this month){% endif %}</span></td>
-    <td data-label="Used" class="n">{% if u.over %}<span class="tag bad">{{ u.used }}, over Budget</span>{% else %}{{ u.used }}{% endif %}</td>
+    <td data-label="Budget" class="wrap">{{ u.budget_view.line }}{% if !u.budget_view.resets.is_empty() %} <span class="sub">{{ u.budget_view.resets }}</span>{% endif %}</td>
+    <td data-label="Used" class="n">{% if u.budget_view.over %}<span class="tag bad">{% if u.budget_view.used != "-" %}{{ u.budget_view.used }}, {% endif %}over Budget</span>{% else %}{{ u.budget_view.used }}{% endif %}</td>
     <td data-label="Rate Limits">{{ u.limits }}</td>
     {% endif %}
-    <td data-label="Keys" class="n"><a href="/admin/keys?user={{ u.id }}" aria-label="{{ u.keys }} active keys of {{ u.name }}">{{ u.keys }}</a></td>
+    <td data-label="Keys" class="n"><a href="/admin/keys?user_id={{ u.id }}" aria-label="{{ u.keys }} active keys of {{ u.name }}">{{ u.keys }}</a></td>
     <td data-label="Status">{% if u.disabled %}<span class="tag warn">Disabled</span>{% else %}Active{% endif %}</td>
-    <td><div class="actions"><button type="button" class="ghost" data-toggle="edit-u{{ u.id }}" aria-expanded="false" aria-controls="edit-u{{ u.id }}" aria-label="Edit User {{ u.name }}">Edit</button></div></td>
+    <td><div class="actions"><a href="{{ u.ledger_href }}" aria-label="Ledger Entries of User {{ u.name }}">Ledger</a>{% if !base.viewer %}<button type="button" class="ghost" data-toggle="edit-u{{ u.id }}" aria-expanded="false" aria-controls="edit-u{{ u.id }}" aria-label="Edit User {{ u.name }}">Edit</button>{% endif %}</div></td>
   </tr>
+  {% if !base.viewer %}
   <tr id="edit-u{{ u.id }}" class="edit-row" data-collapse>
-    <td colspan="{% if base.simple %}5{% else %}9{% endif %}"><div class="edit-panel">
+    <td colspan="{% if base.simple %}5{% else %}8{% endif %}"><div class="edit-panel">
       <form method="post" action="/admin/users/{{ u.id }}" class="stack" aria-label="Edit User {{ u.name }}">
+        <input type="hidden" name="rendered_mode" value="{% if base.simple %}simple{% else %}full{% endif %}">
         <div class="row">
           <div class="field"><label for="u{{ u.id }}-name">Name</label><input id="u{{ u.id }}-name" name="name" value="{{ u.name }}" required autocomplete="off" spellcheck="false"></div>
           <div class="field"><label for="u{{ u.id }}-team">Team</label>{% let team_id = format!("u{}-team", u.id) %}{% call picker::entity(team_id, "team_name", u.team_name.as_str(), "teams", team_choices, "No Team", false) %}</div>
@@ -76,11 +81,14 @@
       </form>
     </div></td>
   </tr>
+  {% endif %}
   {% else %}
-  <tr><td colspan="{% if base.simple %}5{% else %}9{% endif %}" class="empty">No Users yet. Add one above, then add a Virtual Key for it.</td></tr>
+  <tr><td colspan="{% if base.simple %}5{% else %}8{% endif %}" class="empty">{% if !pager.search.is_empty() %}No User matches this search. <a href="/admin/users">Show all Users</a>{% elif filter_team.is_some() %}This Team has no Users. <a href="/admin/users">Show all Users</a>{% else %}No Users yet.{% if !base.viewer %} Add one above, then add a Virtual Key for it.{% endif %}{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
 {% include "pager.html" %}
 {% endblock %}
+
+{% block scripts %}{% if !base.simple && !base.viewer %}{% include "budget_script.html" %}{% endif %}{% endblock %}

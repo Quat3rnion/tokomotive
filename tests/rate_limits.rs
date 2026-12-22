@@ -52,7 +52,16 @@ async fn dashboard_creates_edits_and_validates_rate_limits() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let html = response.text().await.unwrap();
+    // The create response shows only the new key; the list has the editor.
+    let html = http
+        .get(format!("{base}/admin/keys"))
+        .header("cookie", "tokomotive_session=test-session")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(html.contains("name=\"rpm_limit\"") && html.contains("value=\"3\""));
     let keys = db::list_keys(&st.db).await.unwrap();
     let key = keys[0].id;

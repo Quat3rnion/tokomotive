@@ -387,7 +387,7 @@ async fn user_filter_lists_their_keys_and_preselects_them() {
             .await
             .unwrap();
     }
-    let html = a.page(&format!("/admin/keys?user={jonas}")).await;
+    let html = a.page(&format!("/admin/keys?user_id={jonas}")).await;
     assert!(html.contains("jonas-laptop"));
     assert!(!html.contains("maria-laptop"));
     assert!(html.contains("<select id=\"key-user\" name=\"user_name\" required><option value=\"\">Choose a User</option><option value=\"jonas\" selected>jonas</option>"));
