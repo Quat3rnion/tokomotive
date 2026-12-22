@@ -252,7 +252,7 @@ async fn saving_the_global_proxy_keeps_model_resolution() {
         .await;
     assert!(r.status < 400, "{}", r.body);
     // The models.dev identity gives this connected Provider its model ids.
-    a.run("UPDATE providers SET preset='openai' WHERE name='openai'")
+    a.run("UPDATE models_dev_providers SET api='http://127.0.0.1:9' WHERE id='openai'")
         .await;
     a.st.reload_settings().await.unwrap();
     let before = a.post("/admin/route-try", &[("model", "gpt-4o")]).await;

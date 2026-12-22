@@ -578,6 +578,72 @@ cost={input=1}
     assert_eq!(model["id"], "canonical");
 }
 
+/// A Provider that uses a preset on its own base URL is a compatible server.
+/// A Virtual Key that is locked to it must not see, or reach, the model IDs
+/// that models.dev lists for the preset's upstream.
+#[tokio::test]
+async fn preset_on_a_custom_base_url_does_not_offer_models_dev_ids() {
+    let e = env().await;
+    sqlx::query("INSERT OR IGNORE INTO models_dev_providers(id,name,api,npm,doc) VALUES('openai','OpenAI','','','')")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO models_dev_models(provider,id,name,canonical_model_id,details) VALUES('openai','upstream-only','Upstream only','','{}')")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE providers SET preset='openai' WHERE name='pool'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE virtual_keys SET allowed_models=NULL,allowed_providers='[\"pool\"]'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    e.st.reload_settings().await.unwrap();
+    let listed = |e: &Env| {
+        let request = e
+            .http
+            .get(format!("{}/v1/models", e.proxy))
+            .bearer_auth("sk-alice");
+        async move {
+            let list: Value = request.send().await.unwrap().json().await.unwrap();
+            list["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    let names = listed(&e).await;
+    assert!(names.contains(&"gpt-pool".to_owned()), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.ends_with("upstream-only")),
+        "{names:?}"
+    );
+    let r = e
+        .http
+        .get(format!("{}/v1/models/upstream-only", e.proxy))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    // Control: the same data is offered when the base URL is a models.dev API.
+    sqlx::query("UPDATE models_dev_providers SET api=(SELECT base_url FROM providers WHERE name='pool') WHERE id='openai'")
+        .execute(&e.st.db)
+        .await
+        .unwrap();
+    e.st.reload_settings().await.unwrap();
+    let names = listed(&e).await;
+    assert!(names.contains(&"upstream-only".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"pool/upstream-only".to_owned()),
+        "{names:?}"
+    );
+}
+
 #[tokio::test]
 async fn dashboard_body_deadline_does_not_cut_long_proxy_streams() {
     let e = env().await;
