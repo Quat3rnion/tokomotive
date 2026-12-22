@@ -15,6 +15,10 @@ pub struct ModelEntry {
     pub cost: Option<(i64, CardRates)>,
     pub price: Option<(i64, PriceSpec)>,
     pub team_price: HashMap<i64, (i64, PriceSpec)>,
+    /// The context length that the operator set, in tokens.
+    pub context_tokens: Option<i64>,
+    /// The output limit that the operator set, in tokens.
+    pub max_output_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +139,8 @@ mod tests {
             )),
             price: None,
             team_price: HashMap::new(),
+            context_tokens: None,
+            max_output_tokens: None,
         }
     }
 

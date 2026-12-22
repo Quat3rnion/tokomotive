@@ -351,7 +351,19 @@ async fn models(response: Response, list: bool) -> Response {
     if !parts.status.is_success() {
         return error(Format::Gemini, parts.status, message(&v));
     }
-    let model = |v: &Value| json!({"name":format!("models/{}",v["id"].as_str().unwrap_or_default()),"displayName":v["id"],"supportedGenerationMethods":["generateContent","countTokens","embedContent","batchEmbedContents"]});
+    let model = |v: &Value| {
+        let mut model = json!({"name":format!("models/{}",v["id"].as_str().unwrap_or_default()),"displayName":v["id"],"supportedGenerationMethods":["generateContent","countTokens","embedContent","batchEmbedContents"]});
+        // The limits that the list knows, with the Gemini field names.
+        for (gemini, openai) in [
+            ("inputTokenLimit", "context_length"),
+            ("outputTokenLimit", "max_output_tokens"),
+        ] {
+            if let Some(n) = v[openai].as_i64() {
+                model[gemini] = json!(n);
+            }
+        }
+        model
+    };
     axum::Json(if list {
         json!({"models":array(&v["data"]).iter().map(model).collect::<Vec<_>>()})
     } else {

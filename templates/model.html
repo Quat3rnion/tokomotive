@@ -21,7 +21,7 @@
 <section class="panel" aria-labelledby="model-h">
   <h2 id="model-h">Model</h2>
   {% if base.viewer %}
-  <dl class="kv"><div><dt>Provider</dt><dd>{{ provider_name }}</dd></div><div><dt>Aliases</dt><dd>{% if aliases.is_empty() %}None{% else %}{{ aliases }}{% endif %}</dd></div></dl>
+  <dl class="kv"><div><dt>Provider</dt><dd>{{ provider_name }}</dd></div><div><dt>Aliases</dt><dd>{% if aliases.is_empty() %}None{% else %}{{ aliases }}{% endif %}</dd></div><div><dt>Context length (tokens)</dt><dd>{% if context_tokens.is_empty() %}Not set{% else %}{{ context_tokens }}{% endif %}</dd></div><div><dt>Output limit (tokens)</dt><dd>{% if max_output_tokens.is_empty() %}Not set{% else %}{{ max_output_tokens }}{% endif %}</dd></div></dl>
   {% else %}
   <form method="post" action="/admin/models/{{ id }}" class="stack"><input type="hidden" name="expect" value="{{ name }}">
     <div class="row fill">
@@ -31,6 +31,11 @@
       <button>Save Model</button>
     </div>
     <p class="hint" id="m-aliases-help">Other names for this Model, for example 4o or gpt-4o-latest. Type a name and press Enter. Without JavaScript, enter comma-separated names.</p>
+    <div class="row fill">
+      <div class="field"><label for="m-context-tokens">Context length (tokens)</label><input id="m-context-tokens" name="context_tokens" type="number" min="1" step="1" inputmode="numeric" value="{{ context_tokens }}" aria-describedby="m-limits-help"></div>
+      <div class="field"><label for="m-max-output-tokens">Output limit (tokens)</label><input id="m-max-output-tokens" name="max_output_tokens" type="number" min="1" step="1" inputmode="numeric" value="{{ max_output_tokens }}" aria-describedby="m-limits-help"></div>
+    </div>
+    <p class="hint" id="m-limits-help">Optional. Clients read these limits from the model list. A value here replaces the value from models.dev. Leave a field empty to use models.dev, when it has the value.</p>
     <div class="form-error" role="alert" tabindex="-1"></div>
   </form>
   {% endif %}

@@ -1392,6 +1392,10 @@ pub struct ModelPage {
     pub name: String,
     pub aliases: String,
     pub ledger_href: String,
+    /// The context length that the operator set, in tokens. Empty: not set.
+    pub context_tokens: String,
+    /// The output limit that the operator set, in tokens. Empty: not set.
+    pub max_output_tokens: String,
     /// The current Cost Card, or an empty form when there is none.
     pub cost: RatesView,
     pub has_cost: bool,
@@ -1499,6 +1503,11 @@ impl ModelPage {
             name: m.name.clone(),
             aliases: m.aliases.join(", "),
             ledger_href: filtered_ledger("model", &m.name),
+            context_tokens: m.context_tokens.map(|n| n.to_string()).unwrap_or_default(),
+            max_output_tokens: m
+                .max_output_tokens
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             cost: cost.map(RatesView::new).unwrap_or_default(),
             has_cost: cost.is_some(),
             price_mode,

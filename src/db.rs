@@ -204,7 +204,7 @@ pub async fn load_catalog(db: &Db) -> Result<Catalog> {
     let mut entries = Vec::new();
     loop {
         let models = sqlx::query(
-            "SELECT id,name,provider,aliases FROM models WHERE id>? ORDER BY id LIMIT 200",
+            "SELECT id,name,provider,aliases,context_tokens,max_output_tokens FROM models WHERE id>? ORDER BY id LIMIT 200",
         )
         .bind(after)
         .fetch_all(db)
@@ -225,6 +225,8 @@ pub async fn load_catalog(db: &Db) -> Result<Catalog> {
                     cost: None,
                     price: None,
                     team_price: HashMap::new(),
+                    context_tokens: r.get("context_tokens"),
+                    max_output_tokens: r.get("max_output_tokens"),
                 })
                 .collect::<Vec<_>>(),
         );
@@ -290,10 +292,19 @@ pub async fn create_model(db: &Db, name: &str, provider: &str, aliases: &[String
     Ok(id)
 }
 
-pub async fn update_model(db: &Db, id: i64, provider: &str, aliases: &[String]) -> Result<()> {
-    sqlx::query("UPDATE models SET provider = ?, aliases = ? WHERE id = ?")
+pub async fn update_model(
+    db: &Db,
+    id: i64,
+    provider: &str,
+    aliases: &[String],
+    context_tokens: Option<i64>,
+    max_output_tokens: Option<i64>,
+) -> Result<()> {
+    sqlx::query("UPDATE models SET provider = ?, aliases = ?, context_tokens = ?, max_output_tokens = ? WHERE id = ?")
         .bind(provider)
         .bind(serde_json::to_string(aliases)?)
+        .bind(context_tokens)
+        .bind(max_output_tokens)
         .bind(id)
         .execute(db)
         .await?;

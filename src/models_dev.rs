@@ -1,5 +1,9 @@
 //! Validated models.dev data. SQLite is the query source; no catalog blob is cached.
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Read,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -665,6 +669,73 @@ pub async fn output_limit(db: &Db, id: i64) -> Result<Option<i64>> {
             .fetch_one(db)
             .await?,
     )
+}
+
+/// The context length and the output limit of a model, in tokens. `None`
+/// means that the value is not known.
+pub type TokenLimits = (Option<i64>, Option<i64>);
+
+/// Reads models.dev limits for one model list response. It keeps the
+/// models.dev identity of each Provider and the limits of each models.dev
+/// Provider, so a long list needs a few queries and not a few for each name.
+#[derive(Default)]
+pub struct LimitReader {
+    identities: HashMap<String, Option<String>>,
+    mapped: HashMap<i64, Option<(String, String)>>,
+    limits: HashMap<String, HashMap<String, TokenLimits>>,
+}
+
+impl LimitReader {
+    /// The limits of a catalog Model, from the mapping that the Model page
+    /// shows: the overrides on the Model, then the identity of its Provider.
+    pub async fn model(&mut self, db: &Db, id: i64) -> Result<TokenLimits> {
+        let found = match self.mapped.get(&id) {
+            Some(found) => found.clone(),
+            None => {
+                let found = mapped(db, id).await?;
+                self.mapped.insert(id, found.clone());
+                found
+            }
+        };
+        match found {
+            Some((dev, model)) => self.read(db, &dev, &model).await,
+            None => Ok((None, None)),
+        }
+    }
+
+    /// The limits of a model ID that a Provider offers and that has no
+    /// catalog Model. Only the exact models.dev ID matches.
+    pub async fn upstream(&mut self, db: &Db, provider: &str, model: &str) -> Result<TokenLimits> {
+        let dev = match self.identities.get(provider) {
+            Some(dev) => dev.clone(),
+            None => {
+                let dev = provider_for(db, provider).await?;
+                self.identities.insert(provider.to_owned(), dev.clone());
+                dev
+            }
+        };
+        match dev {
+            Some(dev) => self.read(db, &dev, model).await,
+            None => Ok((None, None)),
+        }
+    }
+
+    async fn read(&mut self, db: &Db, dev: &str, model: &str) -> Result<TokenLimits> {
+        if let Some(limits) = self.limits.get(dev) {
+            return Ok(limits.get(model).copied().unwrap_or_default());
+        }
+        let limits: HashMap<String, TokenLimits> =
+            sqlx::query("SELECT id,context,output_limit FROM models_dev_models WHERE provider=?")
+                .bind(dev)
+                .fetch_all(db)
+                .await?
+                .iter()
+                .map(|r| (r.get("id"), (r.get("context"), r.get("output_limit"))))
+                .collect();
+        let found = limits.get(model).copied().unwrap_or_default();
+        self.limits.insert(dev.to_owned(), limits);
+        Ok(found)
+    }
 }
 
 pub async fn reservation_output(db: &Db, model_id: Option<i64>, fallback: i64) -> Result<i64> {

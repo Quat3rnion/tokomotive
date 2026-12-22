@@ -2973,6 +2973,27 @@ struct ModelForm {
     provider: String,
     #[serde(default)]
     aliases: String,
+    /// The context length in tokens. Empty clears it; absent keeps it.
+    context_tokens: Option<String>,
+    /// The output limit in tokens. Empty clears it; absent keeps it.
+    max_output_tokens: Option<String>,
+}
+
+/// One optional token limit of the Model form. Empty means unknown.
+fn token_limit(field: &str, label: &str, raw: &str) -> Result<Option<i64>, Response> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err(field_error(
+            field,
+            format!(
+                "{label} must be a whole number above 0. Leave the field empty if you do not know the value."
+            ),
+        )),
+    }
 }
 
 async fn update_model(
@@ -3004,6 +3025,23 @@ async fn update_model(
     if let Err(r) = check_names(&st, Some(id), name, &aliases) {
         return r;
     }
+    // A request without a limit field keeps the stored value.
+    let stored = st.catalog().models.iter().find(|m| m.id == id).cloned();
+    let stored = stored.as_ref();
+    let context_tokens = match &f.context_tokens {
+        Some(raw) => match token_limit("context_tokens", "The context length", raw) {
+            Ok(v) => v,
+            Err(r) => return r,
+        },
+        None => stored.and_then(|m| m.context_tokens),
+    };
+    let max_output_tokens = match &f.max_output_tokens {
+        Some(raw) => match token_limit("max_output_tokens", "The output limit", raw) {
+            Ok(v) => v,
+            Err(r) => return r,
+        },
+        None => stored.and_then(|m| m.max_output_tokens),
+    };
     if name != old {
         if name.contains(',') {
             return field_error("name", COMMA_NAME);
@@ -3075,7 +3113,17 @@ async fn update_model(
         let route_name = st.router_table().routes.iter().any(|r| r.name == old);
         tryr!(db::rename_model(&st.db, id, &old, name, route_name).await);
     }
-    tryr!(db::update_model(&st.db, id, &f.provider, &aliases).await);
+    tryr!(
+        db::update_model(
+            &st.db,
+            id,
+            &f.provider,
+            &aliases,
+            context_tokens,
+            max_output_tokens
+        )
+        .await
+    );
     tryr!(st.reload_catalog().await);
     saved(
         &format!("/admin/models/{id}"),
