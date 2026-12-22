@@ -69,6 +69,8 @@ struct MappingForm {
     #[serde(default)]
     models_dev_model: String,
     cost_pinned: Option<String>,
+    /// The Model name as rendered: refuses a form of a replaced Model.
+    expect: Option<String>,
 }
 
 async fn save_mapping(
@@ -78,6 +80,9 @@ async fn save_mapping(
     Form(f): Form<MappingForm>,
 ) -> Response {
     let _guard = st.settings_write.lock().await;
+    if let Err(r) = listed_model(&st, id, f.expect.as_deref()) {
+        return r;
+    }
     let provider = f.models_dev_provider.trim();
     let model = f.models_dev_model.trim();
     if !model.is_empty() && provider.is_empty() {

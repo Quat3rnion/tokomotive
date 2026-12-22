@@ -697,9 +697,19 @@ pub async fn insert_entry(db: &Db, e: &NewEntry) -> Result<Option<i64>> {
 }
 
 pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntry) -> Result<i64> {
+    insert_entry_as(tx, e, "").await
+}
+
+/// The Ledger row. `refs` are the Model, Cost Card and Price Card ids.
+async fn insert_row(
+    tx: &mut sqlx::SqliteConnection,
+    e: &NewEntry,
+    refs: [Option<i64>; 3],
+) -> sqlx::Result<i64> {
     let u = &e.usage;
     let q = &e.quote;
-    let id = sqlx::query(
+    let [model_id, cost_card_id, price_card_id] = refs;
+    Ok(sqlx::query(
         "INSERT INTO ledger(ts_ms, user_id, key_id, team_id, provider, endpoint, requested_model, model, model_id, status, streamed,
             input, output, cache_read, cache_write_5m, cache_write_1h, cost_micros, price_micros, cost_card_id, price_card_id,
             unpriced, estimated, latency_ms, ttft_ms, client_aborted, image_input, image_output, provider_key, attempts, subscription, reported_cost_micros, session_affinity, service_units, cache_hit)
@@ -713,7 +723,7 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(&e.endpoint)
     .bind(&e.requested_model)
     .bind(&e.model)
-    .bind(q.model_id)
+    .bind(model_id)
     .bind(e.status as i64)
     .bind(e.streamed)
     .bind(u.input)
@@ -723,8 +733,8 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(u.cache_write_1h)
     .bind(q.cost_micros)
     .bind(q.price_micros)
-    .bind(q.cost_card_id)
-    .bind(q.price_card_id)
+    .bind(cost_card_id)
+    .bind(price_card_id)
     .bind(q.unpriced)
     .bind(e.estimated)
     .bind(e.latency_ms)
@@ -741,7 +751,38 @@ pub(crate) async fn insert_entry_in(tx: &mut sqlx::SqliteConnection, e: &NewEntr
     .bind(e.cache_hit)
     .execute(&mut *tx)
     .await?
-    .last_insert_rowid();
+    .last_insert_rowid())
+}
+
+/// `request` identifies the entry in the log.
+pub(crate) async fn insert_entry_as(
+    tx: &mut sqlx::SqliteConnection,
+    e: &NewEntry,
+    request: &str,
+) -> Result<i64> {
+    let u = &e.usage;
+    let q = &e.quote;
+    let refs = [q.model_id, q.cost_card_id, q.price_card_id];
+    let id = match insert_row(tx, e, refs).await {
+        // The Model was deleted after the request resolved it. The amounts
+        // are frozen on the entry (ADR 0002), so keep them and drop the links.
+        // A failed statement leaves the transaction usable.
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|d| d.is_foreign_key_violation()) =>
+        {
+            let id = insert_row(tx, e, [None; 3]).await?;
+            tracing::warn!(
+                request_id = %request,
+                ledger_id = id,
+                model = q.model_name.as_deref().unwrap_or_default(),
+                "the Model or a Card of this Ledger Entry no longer exists; written without the references"
+            );
+            id
+        }
+        inserted => inserted?,
+    };
 
     if e.semantic_cache_hit || e.semantic_cache_embed {
         sqlx::query("UPDATE ledger SET semantic_cache_hit=?,semantic_cache_embed=? WHERE id=?")
