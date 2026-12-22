@@ -44,7 +44,7 @@
   {% for u in users %}
   <tr id="u{{ u.id }}">
     <th scope="row"><span class="name">{{ u.name }}</span></th>
-    <td data-label="Team">{{ u.team }}</td>
+    <td data-label="Team"><span class="trunc" title="{{ u.team }}">{{ u.team }}</span></td>
     {% if !base.simple %}
     <td data-label="Budget" class="wrap">{{ u.budget_view.line }}{% if !u.budget_view.resets.is_empty() %} <span class="sub">{{ u.budget_view.resets }}</span>{% endif %}</td>
     <td data-label="Used" class="n">{% if u.budget_view.over %}<span class="tag bad">{% if u.budget_view.used != "-" %}{{ u.budget_view.used }}, {% endif %}over Budget</span>{% else %}{{ u.budget_view.used }}{% endif %}</td>

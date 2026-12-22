@@ -2040,6 +2040,7 @@ async fn keys_page(st: &AppState, q: ListQ, uri: &str) -> Response {
     page.revoked_total = tryr!(db::revoked_key_count(&st.db, &q.page.q, filter).await);
     page.revoked_pager = revoked_pager;
     page.pager.label = "Active key pages".into();
+    page.pager.search_label = "Search by label, User or key prefix";
     page.revoked_pager.label = "Revoked key pages".into();
     page.revoked_open = q.revoked_after.is_some() || q.revoked_before.is_some();
     page.filter_user = match filter {

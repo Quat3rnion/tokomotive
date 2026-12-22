@@ -29,8 +29,8 @@
   {% for m in models %}
   <tr id="m{{ m.id }}">
     <th scope="row"><a href="/admin/models/{{ m.id }}">{{ m.name }}</a> <button type="button" class="ghost" data-copy="{{ m.name }}" aria-label="Copy Model name {{ m.name }}">Copy</button></th>
-    <td data-label="Provider"><a href="{{ m.provider_href }}">{{ m.provider }}</a></td>
-    <td data-label="Aliases" class="muted{% if m.aliases.is_empty() %} none{% endif %}">{% if m.aliases.is_empty() %}<span class="vh">none</span>{% else %}{{ m.aliases }}{% endif %}</td>
+    <td data-label="Provider"><span class="trunc" title="{{ m.provider }}"><a href="{{ m.provider_href }}">{{ m.provider }}</a></span></td>
+    <td data-label="Aliases" class="muted{% if m.aliases.is_empty() %} none{% endif %}">{% if m.aliases.is_empty() %}<span class="vh">none</span>{% else %}<span class="trunc" title="{{ m.aliases }}">{{ m.aliases }}</span>{% endif %}</td>
     {% if !base.simple %}{% if let Some(c) = m.cost %}
     <td class="n rate">{{ c.input }}</td><td class="n rate">{{ c.output }}</td><td class="n rate">{{ c.cache_read }}</td>
     <td class="n rate">{{ c.cache_write_5m }}</td><td class="n rate">{{ c.cache_write_1h }}</td>

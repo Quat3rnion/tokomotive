@@ -1,5 +1,5 @@
-<form method="get" class="row list-filter" aria-label="Search by name">
+<form method="get" class="row list-filter" aria-label="{{ pager.search_label }}">
   {% for (name,value) in pager.filters %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
-  <div class="field"><label for="page-search">Name search</label><input type="search" id="page-search" name="q" value="{{ pager.search }}"></div>
+  <div class="field"><label for="page-search">{{ pager.search_label }}</label><input type="search" id="page-search" name="q" value="{{ pager.search }}"></div>
   <button>Search</button>
 </form>

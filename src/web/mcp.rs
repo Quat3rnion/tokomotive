@@ -590,7 +590,8 @@ async fn log(
     q.keyset_desc(&mut query, "c.id");
     let rows = tryr!(query.build_query_as::<CallView>().fetch_all(&st.db).await);
     let page = crate::pagination::Page::new(rows, &q, |c| c.id);
-    let pager = Pager::keyset(&uri.to_string(), &q, &page);
+    let mut pager = Pager::keyset(&uri.to_string(), &q, &page);
+    pager.search_label = "Search server, tool, key or User";
     render(LogPage {
         base: Base::new(&st),
         calls: page.items,

@@ -520,6 +520,179 @@ async function main() {
     });
   }
 
+  await check('PICK-1 a server error marks the visible input of an id picker', '/admin/users', async page => {
+    await load(page, `<form id="attach" method="post" action="/admin/x"><div class="field"><label for="vk">Virtual Key</label>
+      <span class="cb" data-picker="single" data-strict data-kind="keys" data-id-value data-endpoint="/admin/search/keys">
+      <select id="vk" name="key_id"><option value="">No Virtual Key</option><option value="7" selected>ci</option></select></span></div>
+      <button>Add attachment</button><div class="form-error" role="alert" tabindex="-1"></div></form>`);
+    await page.evaluate(() => {
+      const slot = document.querySelector('#attach .form-error');
+      slot.innerHTML = '<p data-field="key_id">This key is revoked.</p>';
+      document.body.dispatchEvent(new CustomEvent('htmx:afterSettle', { bubbles: true, detail: { target: slot, xhr: { status: 400 } } }));
+    });
+    const input = page.locator('#vk');
+    assert.equal(await input.getAttribute('aria-invalid'), 'true');
+    assert.match(await input.getAttribute('aria-describedby'), /form-error-\d+/);
+    assert.equal(await page.locator('#attach input[type=hidden][aria-invalid]').count(), 0);
+    await input.press('End');
+    await input.pressSequentially('x');
+    assert.equal(await input.getAttribute('aria-invalid'), null);
+    assert.equal(await page.locator('#attach .form-error').innerText(), '');
+  });
+
+  await check('RV1-8 "All MCP servers" ignores unmatched text in the hidden picker', '/admin/keys', async page => {
+    const sent = [];
+    await holdPosts(page, sent);
+    await page.locator('button[aria-label^="Edit key"]').first().click();
+    const row = page.locator('tr.edit-row:not([hidden])');
+    const input = row.locator('input[id$="-mcp-allow"]');
+    await input.fill('no-such/tool');
+    await row.locator('input[name=mcp_all]').check();
+    await row.getByRole('button', { name: 'Save MCP access' }).click();
+    await page.waitForTimeout(200);
+    assert.equal(sent.length, 1);
+    await row.locator('input[name=mcp_all]').uncheck();
+    assert.ok(await input.isEnabled(), 'usable again when the box is cleared');
+  });
+
+  await check('V1-6 the Live button shows its pressed state', '/admin/ledger', async page => {
+    const live = page.locator('#ledger-live');
+    const look = () => live.evaluate(b => [getComputedStyle(b).backgroundColor, getComputedStyle(b).borderColor].join());
+    await page.mouse.move(0, 0);
+    const off = await look();
+    await live.press('Enter');
+    assert.equal(await live.getAttribute('aria-pressed'), 'true');
+    assert.notEqual(await look(), off);
+    await live.press('Enter');
+  });
+
+  await check('V1-7 Usage has no invisible Tab stops on a phone', '/admin/usage', async page => {
+    assert.equal(await page.locator('.usage thead a:visible').count(), 0);
+    assert.ok(!(await page.locator('.sort-hint').isVisible()));
+    await page.setViewportSize({ width: 1440, height: 900 });
+    assert.ok(await page.locator('.usage thead a:visible').count() > 0);
+  }, page => page.setViewportSize({ width: 390, height: 844 }));
+
+  await check('V1-13 the header controls stay beside the brand', '/admin/users', async page => {
+    const layout = () => page.evaluate(() => {
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      const [brand, end, nav] = [box('.brand'), box('.bar-end'), box('header nav')];
+      return {
+        beside: end.top < brand.bottom && end.bottom > brand.top,
+        overlap: nav.top < end.bottom - 1 && nav.bottom > end.top + 1 && nav.right > end.left,
+        fits: end.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth,
+      };
+    });
+    const expected = { beside: true, overlap: false, fits: true };
+    for (const mode of ['Full', 'Simple']) {
+      await page.evaluate(mode => {
+        document.querySelector('.account .trunc').textContent = 'account-' + 'x'.repeat(52);
+        if (mode === 'Simple') { document.querySelector('.brand').insertAdjacentHTML('afterend', '<a class="tag info mode" href="/admin/settings">Simple Mode</a>'); }
+      }, mode);
+      for (const width of [721, 1085, 1100, 1280, 1366, 1440, 1560, 1920]) {
+        await page.setViewportSize({ width, height: 800 });
+        assert.deepEqual(await layout(), expected, `${mode} ${width}`);
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok((await layout()).fits, `${mode} 390`);
+    }
+  });
+
+  for (const width of [1440, 1100, 390]) {
+    await check(`V6-19 an in-page link stops just below the header at ${width}`, '/admin/settings', async page => {
+      await page.locator('.toc a[href="#observability-h"]').click();
+      await page.waitForTimeout(100);
+      const gap = await page.evaluate(() => {
+        const header = document.querySelector('header');
+        const under = getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0;
+        return document.getElementById('observability-h').getBoundingClientRect().top - under;
+      });
+      assert.ok(gap >= 0 && gap < 24, `gap: ${gap}`);
+    }, page => page.setViewportSize({ width, height: 800 }));
+  }
+
+  await check('V5-18 an error on a rule name keeps the columns', '/admin/guardrails', async page => {
+    await page.locator('.guard-set [data-add-rule]').first().click();
+    const places = await page.evaluate(() => {
+      const grid = document.querySelector('.rule-list .rule-grid');
+      const at = () => [...grid.querySelectorAll(':scope > :not(.form-error)')].map(x => {
+        const r = x.getBoundingClientRect(), g = grid.getBoundingClientRect();
+        return [r.left - g.left, r.top - g.top, r.width].map(Math.round).join();
+      });
+      const before = at();
+      const slot = grid.closest('form').querySelector('.form-error');
+      slot.innerHTML = `<p data-field="${grid.querySelector('input').name}">Enter a name.</p>`;
+      document.body.dispatchEvent(new CustomEvent('htmx:afterSettle', { bubbles: true, detail: { target: slot, xhr: { status: 400 } } }));
+      return { moved: slot.parentElement === grid, before, after: at() };
+    });
+    assert.ok(places.moved);
+    assert.deepEqual(places.after, places.before);
+  }, page => page.setViewportSize({ width: 1440, height: 900 }));
+
+  await check('V4-11 the key expiry shows the whole date and time', '/admin/keys', async page => {
+    assert.ok(await page.locator('input[name=expires_at]').first().evaluate(i => i.offsetWidth) >= 170);
+  });
+
+  await check('V4-23 a key card uses the row beside the label', '/admin/keys', async page => {
+    const card = await page.evaluate(() => {
+      const row = document.querySelector('table.keys tbody tr');
+      row.cells[0].insertAdjacentHTML('beforeend', '<span class="sub">ci</span>');
+      const text = cell => {
+        cell.textContent = 'word '.repeat(60);
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        return range.getBoundingClientRect().width;
+      };
+      return {
+        room: row.clientWidth - 9.5 * 12,
+        values: [...row.querySelectorAll('td[data-label]')].map(text),
+        labelBelow: row.querySelector('.sub:last-child').getBoundingClientRect().top >= row.querySelector('button').getBoundingClientRect().bottom,
+      };
+    });
+    assert.ok(card.values.every(width => width > card.room - 40 && width <= card.room), JSON.stringify(card));
+    assert.ok(card.labelBelow, 'the label is below the title line');
+  }, page => page.setViewportSize({ width: 390, height: 844 }));
+
+  await check('V1-3 a value, its Copy button and a link are apart', '/admin/users', async page => {
+    await load(page, '<dl class="kv"><div><dt>Entry</dt><dd id="group">#7 <button type="button" class="ghost">Copy</button> <a href="#x">Timeline</a></dd></div></dl>');
+    const gaps = await page.evaluate(() => {
+      const group = document.getElementById('group');
+      const range = document.createRange();
+      range.selectNode(group.firstChild);
+      const [text, copy, link] = [range, ...group.children].map(x => x.getBoundingClientRect());
+      return [copy.left - text.right, link.left - copy.right];
+    });
+    assert.ok(gaps.every(gap => gap >= 7 && gap <= 13), JSON.stringify(gaps));
+  });
+
+  // Unbroken 60-character names of each kind that a form accepts.
+  await check('V2-4 long names do not widen a page on a phone', '/admin/users', async page => {
+    const long = kind => `${kind}-`.padEnd(60, 'x');
+    const saved = await page.evaluate(async forms => {
+      const all = [];
+      for (const [path, fields] of forms) {
+        const response = await fetch(path, { method: 'POST', redirect: 'manual', body: new URLSearchParams(fields) });
+        all.push(response.type);
+      }
+      return all;
+    }, [
+      ['/admin/teams', { name: long('team') }],
+      ['/admin/users', { name: long('user'), team_name: long('team') }],
+      ['/admin/providers', { name: long('provider'), kind: 'openai', base_url: 'http://127.0.0.1:9', api_key: 'sk-test-1234' }],
+      ['/admin/models', { name: long('model'), provider: long('provider') }],
+      ['/admin/guardrails', { name: long('set'), max_text_bytes: '1024', enabled: 'on', rules: '[]' }],
+      ['/admin/settings/accounts', { username: long('account'), role: 'viewer', password: 'long-password-1' }],
+    ]);
+    assert.deepEqual(saved, Array(6).fill('opaqueredirect'));
+    const wide = [];
+    for (const path of [`users?q=${long('user')}`, `teams?q=${long('team')}`, `providers?q=${long('provider')}`, `models?q=${long('model')}`, 'keys', 'guardrails', 'hooks', 'settings']) {
+      await page.goto(`${base}/admin/${path}`);
+      const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      if (over > 0) wide.push(`${path.slice(0, 12)} +${over}`);
+    }
+    assert.deepEqual(wide, []);
+  }, page => page.setViewportSize({ width: 390, height: 844 }));
+
   await browser.close();
   assert.deepEqual(failures, []);
 }

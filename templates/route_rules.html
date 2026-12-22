@@ -24,7 +24,7 @@
 <fieldset data-rule><legend>{% if row.value("name").is_empty() %}New rule{% else %}{{ row.value("name") }}{% endif %}</legend>
 <input type="hidden" name="rule[{{ row.key }}][id]" value="{{ row.value("id") }}">
 <div class="row">
-<label>Name <input name="rule[{{ row.key }}][name]" value="{{ row.value("name") }}" maxlength="80"></label>
+<label>Name <input class="wide" name="rule[{{ row.key }}][name]" value="{{ row.value("name") }}" maxlength="80"></label>
 <label class="check"><input type="checkbox" name="rule[{{ row.key }}][enabled]"{% if row.value("enabled") == "on" %} checked{% endif %}> Enabled</label>
 <label class="check"><input type="checkbox" name="rule[{{ row.key }}][remove]"{% if row.value("remove") == "on" %} checked{% endif %}> Remove this rule</label>
 <button type="button" class="ghost" data-rule-move="-1" aria-label="Move rule up" hidden>Up</button><button type="button" class="ghost" data-rule-move="1" aria-label="Move rule down" hidden>Down</button>

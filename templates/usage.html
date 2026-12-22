@@ -4,7 +4,7 @@
 {% block nav_overview %}aria-current="page"{% endblock %}
 {% block content %}
 <h1>Usage by {% if group=="user" %}User{% else if group=="team" %}Team{% else if group=="provider" %}Provider{% else %}Model{% endif %}</h1>
-<p><a href="/admin?range={{ range }}">Back to the Overview</a>. Select a column to change the sort order.</p>
+<p><a href="/admin?range={{ range }}">Back to the Overview</a>. <span class="sort-hint">Select a column to change the sort order.</span></p>
 <form method="get" class="panel row" aria-label="Usage groups">
   <label>Group <select name="group"><option value="model"{% if group=="model" %} selected{% endif %}>Model</option><option value="user"{% if group=="user" %} selected{% endif %}>User</option><option value="team"{% if group=="team" %} selected{% endif %}>Team</option><option value="provider"{% if group=="provider" %} selected{% endif %}>Provider</option></select></label>
   <label>Time range <select name="range"><option value="24h"{% if range=="24h" %} selected{% endif %}>24 hours</option><option value="7d"{% if range=="7d" %} selected{% endif %}>7 days</option><option value="30d"{% if range=="30d" %} selected{% endif %}>30 days</option></select></label>

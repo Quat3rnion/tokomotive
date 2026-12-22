@@ -50,7 +50,7 @@
 {%- if !h.is_attached(attachments) %}
 <p class="empty">Not attached. The hook does not run until you attach it.</p>
 {%- else %}
-<ul class="key-list">{% for a in attachments %}{% if a.hook_id == h.id %}<li>{% if a.href.is_empty() %}{{ a.target }}{% else %}<a href="{{ a.href }}">{{ a.target }}</a>{% endif %}<form method="post" action="/admin/hooks/attachments/{{ a.id }}/delete" class="inline" data-confirm="Delete the attachment {{ a.target }} of hook {{ h.name }}?"><input type="hidden" name="expect" value="{{ h.name }}"><button class="ghost danger">Delete attachment<span class="vh"> {{ a.target }}</span></button></form></li>{% endif %}{% endfor %}</ul>
+<ul class="key-list">{% for a in attachments %}{% if a.hook_id == h.id %}<li><span>{% if a.href.is_empty() %}{{ a.target }}{% else %}<a href="{{ a.href }}">{{ a.target }}</a>{% endif %}</span><form method="post" action="/admin/hooks/attachments/{{ a.id }}/delete" class="inline" data-confirm="Delete the attachment {{ a.target }} of hook {{ h.name }}?"><input type="hidden" name="expect" value="{{ h.name }}"><button class="ghost danger">Delete attachment<span class="vh"> {{ a.target }}</span></button></form></li>{% endif %}{% endfor %}</ul>
 {%- endif %}
 <form method="post" action="/admin/hooks/{{ h.id }}/attach" class="stack subform">
 <input type="hidden" name="expect" value="{{ h.name }}">

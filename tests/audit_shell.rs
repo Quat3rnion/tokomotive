@@ -708,6 +708,22 @@ async fn browser_scripts() {
     assert!(status.success());
 }
 
+#[tokio::test]
+async fn the_search_label_names_what_the_page_searches() {
+    let a = app().await;
+    for (path, label) in [
+        ("/admin/users", "Name search"),
+        ("/admin/keys", "Search by label, User or key prefix"),
+        ("/admin/mcp/log", "Search server, tool, key or User"),
+    ] {
+        let (_, html) = a.get(path).await;
+        assert!(
+            html.contains(&format!("<label for=\"page-search\">{label}</label>")),
+            "{path}"
+        );
+    }
+}
+
 // A script that posts an action without a body (no Content-Type) still works
 // when every field of the form is optional.
 #[tokio::test]

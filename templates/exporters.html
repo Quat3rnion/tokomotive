@@ -46,8 +46,10 @@
 <div class="field"><label for="ex{{ e.id }}-site">Site</label><select id="ex{{ e.id }}-site" name="site"{% if locked %} disabled{% endif %}>
 <option{% if e.site == "US1" %} selected{% endif %}>US1</option><option{% if e.site == "US3" %} selected{% endif %}>US3</option><option{% if e.site == "US5" %} selected{% endif %}>US5</option><option{% if e.site == "EU1" %} selected{% endif %}>EU1</option><option{% if e.site == "AP1" %} selected{% endif %}>AP1</option><option{% if e.site == "gov" %} selected{% endif %}>gov</option>
 </select></div>
+<div class="checks">
 <label class="check"><input type="checkbox" name="spans"{% if e.spans %} checked{% endif %}{% if e.site == "gov" %} disabled{% endif %}>LLM Observability spans</label>
 <label class="check"><input type="checkbox" name="metrics"{% if e.metrics %} checked{% endif %}>Request, token{% if !base.simple %}, Cost{% endif %} and latency metrics</label>
+</div>
 <p class="hint">The gov site supports metrics only. <a href="https://docs.datadoghq.com/llm_observability/setup/api/" rel="noreferrer">Datadog availability</a>.</p>
 </fieldset>
 <fieldset data-export-kind="maxim"{% if e.kind != "maxim" %} hidden{% endif %}><legend>Maxim</legend>

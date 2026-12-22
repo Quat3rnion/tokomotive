@@ -292,7 +292,7 @@ async fn list_filters_follow_the_heading_and_intro_and_are_not_panels() {
         let html = a.page(&format!("/admin/{path}")).await;
         let content = html.split("<h1>").nth(1).unwrap();
         let intro = content.find("</p>").unwrap();
-        let filter = content.find("aria-label=\"Search by name\"").unwrap();
+        let filter = content.find("class=\"row list-filter\"").unwrap();
         assert!(intro < filter, "{path}: intro must precede search");
         assert!(
             html.contains("<form method=\"get\" class=\"row list-filter\""),
