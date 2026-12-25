@@ -164,8 +164,10 @@ fn screenshots_cover_dashboard_routes_and_readme() {
 
 #[test]
 fn screenshot_push_hook_contract() {
+    let fixtures = tempfile::tempdir().unwrap();
     let status = std::process::Command::new("bash")
         .arg("scripts/screenshots/test-hook.sh")
+        .env("SHOTS_TEST_TMPDIR", fixtures.path())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
         .unwrap();

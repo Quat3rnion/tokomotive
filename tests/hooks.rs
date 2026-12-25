@@ -900,6 +900,12 @@ async fn event_queue_is_bounded_and_drops_with_a_metric() {
     let metrics = METRICS.get_or_init(|| tokomotive::metrics::install().unwrap());
     let e = env().await;
     let (id, _) = e.create("queue-bound", &["event"]).await;
+    // The blocked events must hold their slots until all the requests are sent.
+    sqlx::query("UPDATE hooks SET timeout_ms=30000 WHERE id=?")
+        .bind(id)
+        .execute(&e.st.db)
+        .await
+        .unwrap();
     e.attach(id, &[("global", "on")]).await;
     e.mock.block_events.store(true, Ordering::SeqCst);
     for n in 0..72 {
