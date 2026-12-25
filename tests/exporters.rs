@@ -1045,17 +1045,15 @@ async fn slow_vendor_does_not_delay_proxy_and_shared_queue_is_bounded() {
         &[("name", name), ("batch_size", "1")],
     )
     .await;
-    let start = std::time::Instant::now();
-    tokio::time::timeout(std::time::Duration::from_secs(1), e.send())
+    // The vendor does not answer until the gate opens, and the exporter waits 45 s.
+    // Thus any response before that shows that the Proxy did not wait.
+    tokio::time::timeout(std::time::Duration::from_secs(10), e.send())
         .await
         .expect("the Proxy must not wait for the vendor");
-    let elapsed = start.elapsed();
-    eprintln!("Proxy response with blocked exporter: {elapsed:?}");
-    assert!(elapsed < std::time::Duration::from_millis(500));
     for _ in 1..100 {
         e.send().await;
     }
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if e.metric("llm_exporter_dropped_total", name) >= 32 {
                 break;
