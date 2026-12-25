@@ -506,6 +506,9 @@ Expected: each `test result:` line says `ok`, and `cargo clippy` prints no
 warnings. The tests start a mock Provider and a Proxy on random free ports and use
 a temporary database. They do not use port 3000 or port 4095.
 
+`scripts/check.sh` runs these commands and all the other checks of CI. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Common failures
 
 | Symptom                                                                                                  | Cause                                                | Fix                                                                                           |

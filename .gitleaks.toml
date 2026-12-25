@@ -1,0 +1,23 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up keys in tests and documents, and public OAuth scope and beta lists"
+regexTarget = "line"
+regexes = [
+  '''sk-legacy-1234''',
+  '''sk-plain-4b8e''',
+  '''replacement-key-5678''',
+  '''sk-dev-agent-change-me''',
+  '''CLAUDE_SCOPES: &str = "org:create_api_key ''',
+  '''CLAUDE_BETAS: &str = "oauth-''',
+]
+
+[[allowlists]]
+description = "Made-up secrets that the Guardrail detectors must find"
+targetRules = ["private-key", "slack-bot-token", "jwt"]
+paths = [
+  '''^(.*/)?tests/guardrails\.rs$''',
+  '''^(.*/)?tests/audit_guardrails_hooks\.rs$''',
+  '''^(.*/)?tests/audit_review_ops\.rs$''',
+]

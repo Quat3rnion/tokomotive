@@ -1,0 +1,32 @@
+# This runs the same gate as .github/workflows/check.yml. GitHub makes the releases.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+check:
+  image: rust:1.99.1-bookworm
+  tags: [docker, linux, shared]
+  timeout: 90 minutes
+  variables:
+    GIT_DEPTH: "0"
+    CARGO_HOME: $CI_PROJECT_DIR/target/cargo-home
+    CI_TOOLS_DIR: $CI_PROJECT_DIR/target/ci-tools
+  cache:
+    key:
+      files: [Cargo.lock, scripts/ci/install-tools.sh]
+    paths:
+      - target/cargo-home/registry
+      - target/ci-tools
+  script:
+    - rustup toolchain install
+    - scripts/check.sh
+  coverage: '/^Line coverage: (\d+\.\d+)%/'
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [target/reports]
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: target/reports/cobertura.xml

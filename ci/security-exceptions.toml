@@ -1,0 +1,23 @@
+# Known vulnerabilities that the owner accepted. The gate fails when an
+# exception expires or is not needed. Each new or changed entry needs approval
+# from the owner.
+
+[[exception]]
+id = "RUSTSEC-2023-0071"
+package = "rsa"
+finding = "Private key operations are not constant-time (Marvin attack)."
+scope = "Tests that make a temporary key, and an unused optional part of sqlx in Cargo.lock."
+rationale = "sqlx 0.8 keeps rsa 0.9 in Cargo.lock. The released program does not contain it."
+mitigation = "The released program uses rsa 0.10, which has the fix, through jsonwebtoken 12."
+owner = "quaternion"
+expires = 2027-03-31
+
+[[exception]]
+id = "RUSTSEC-2026-0459"
+package = "libsqlite3-sys"
+finding = "A crafted database and WAL file pair can show stale process memory (CVE-2026-119375)."
+scope = "The database file that the Proxy opens at start."
+rationale = "The fix needs an upgrade from sqlx 0.8 to 0.9, which is a separate change."
+mitigation = "Only the service user can write to the data directory."
+owner = "quaternion"
+expires = 2027-03-31

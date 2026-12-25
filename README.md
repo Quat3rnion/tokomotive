@@ -296,11 +296,14 @@ These items are not scheduled. Each item has an issue for discussion.
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+scripts/check.sh
 ```
 
-The code needs Rust 1.88 or newer (edition 2024).
+This runs all the checks that CI runs. The code needs Rust 1.88 or newer (edition
+2024). `rust-toolchain.toml` selects the version that CI uses, and `rustup`
+installs it. See [CONTRIBUTING.md](CONTRIBUTING.md) for changes and releases,
+[SECURITY.md](SECURITY.md) to report a vulnerability, and
+[CHANGELOG.md](CHANGELOG.md) for the changes in each version.
 
 ## License
 

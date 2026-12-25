@@ -1,0 +1,23 @@
+Third-party software in Tokomotive
+==================================
+
+Tokomotive also contains these files:
+
+- htmx (Zero-Clause BSD), https://htmx.org
+- IBM Plex Sans (SIL Open Font License 1.1), see OFL.txt
+- Model data from models.dev (MIT, Copyright (c) 2025 models.dev),
+  https://github.com/anomalyco/models.dev. The MIT License text is below.
+
+Rust crates:
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
