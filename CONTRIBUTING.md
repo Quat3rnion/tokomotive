@@ -19,7 +19,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org), for example
 ## What the check runs
 
 `scripts/check.sh` runs on Linux x86_64. It needs `rustup`, Python 3.11 or newer,
-a C compiler, `curl` and a full Git history. It downloads the other tools at fixed
+Node.js, a C compiler, `curl` and a full Git history. It downloads the other tools at fixed
 versions and compares their checksums. The browser tests are not part of it: see
 [INSTALL.md](INSTALL.md).
 

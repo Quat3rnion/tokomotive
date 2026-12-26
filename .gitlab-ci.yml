@@ -18,6 +18,12 @@ check:
     paths:
       - target/cargo-home/registry
       - target/ci-tools
+  before_script:
+    # Some tests run dashboard scripts in Node.
+    - apt-get -qq update && apt-get -qq install -y --no-install-recommends nodejs >/dev/null
+    # Tests need names below .invalid to fail. A search domain with a wildcard
+    # record answers them. Docker mounts this file, so write to it in place.
+    - resolv=$(grep -v '^search' /etc/resolv.conf) && echo "$resolv" > /etc/resolv.conf
   script:
     - rustup toolchain install
     - scripts/check.sh
